@@ -1,0 +1,66 @@
+#![deny(warnings)]
+#![forbid(unsafe_code)]
+
+//! MLCA Wire Protocol v1, JSON-RPC 2.0 schemas, and strong-validated `config.toml` parser.
+
+pub mod config;
+pub mod frame;
+pub mod rpc;
+
+pub use config::{
+    ConfigError, ExtensionsConfig, HygieneConfig, MlcaConfig, NetworkConfig, PrivacyConfig,
+    SecurityConfig, ToolConfig, ToolFamily, WorkspaceConfig, WorkspaceKind, WorkspacePerm,
+};
+pub use frame::{
+    FrameError, FrameType, InputAckStatus, InputMode, SnapshotFlags, WireFrame,
+    FLOW_ACK_FRAME_LEN, HEARTBEAT_FRAME_LEN, INPUT_ACK_FRAME_LEN, MAX_CONTROL_RPC_PAYLOAD_BYTES,
+    MAX_DISPLAY_PAYLOAD_BYTES, MAX_STDIN_PAYLOAD_BYTES, PTY_STDIN_HEADER_LEN,
+    PTY_STDOUT_HEADER_LEN, SCREEN_SNAPSHOT_HEADER_LEN,
+};
+pub use rpc::{
+    AttentionHint, AuthExpiringSoonParams, AuthSessionUpdatedParams, CatalogListResult,
+    ExitNodeWarning, JsonRpcError, JsonRpcId, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest,
+    JsonRpcResponse, OkResult, RegisteredTool, RegisteredWorkspace, SessionAcquireWriteParams,
+    SessionAcquireWriteResult, SessionAttachMode, SessionAttachParams, SessionAttachResult,
+    SessionCloseParams, SessionClosedParams, SessionCreateParams, SessionCreateResult,
+    SessionDetachParams, SessionDetachedParams, SessionListResult, SessionReleaseWriteParams,
+    SessionResizeParams, SessionResizeResult, SessionState, SessionSummary, SessionUpdatedParams,
+    WriteLeaseChangedParams, WriteLeaseInfo, WriterStateWire,
+};
+
+/// WebSocket subprotocol identifier negotiated via `Sec-WebSocket-Protocol`.
+pub const WS_SUBPROTOCOL: &str = "mlca.v1";
+
+/// Prefix for single-use WebSocket upgrade tickets inside `Sec-WebSocket-Protocol`.
+pub const WS_TICKET_SUBPROTOCOL_PREFIX: &str = "ticket.";
+
+/// Strict `__Host-` session cookie name.
+pub const SESSION_COOKIE_NAME: &str = "__Host-mlca_sid";
+
+/// Required CSRF defense header for all mutating HTTP POST endpoints.
+pub const CSRF_HEADER_NAME: &str = "x-mlca-csrf";
+pub const CSRF_HEADER_VALUE: &str = "1";
+
+/// Standard MLCA WebSocket close codes (`docs/03 §2.1`).
+pub const WS_CLOSE_DEVICE_REVOKED: u16 = 4401;
+pub const WS_CLOSE_SESSION_EXPIRED: u16 = 4403;
+pub const WS_CLOSE_PROTOCOL_VIOLATION: u16 = 4408;
+
+/// Process exit code when daemon refuses privileged (root / Windows Admin) execution (`docs/02 §1.1`).
+pub const PRIVILEGED_EXIT_CODE: i32 = 77;
+
+/// Flow-control watermarks measured strictly in actually-sent wire bytes (`docs/03 §1.4`).
+pub const FLOW_HIGH_WATERMARK_BYTES: u64 = 256 * 1024;
+pub const FLOW_LOW_WATERMARK_BYTES: u64 = 64 * 1024;
+
+/// Maximum ring-buffer gap eligible for incremental `0x01` catch-up on `session.attach` (`docs/03 §1.2`).
+pub const ATTACH_MAX_DELTA_BYTES: u64 = 32 * 1024;
+
+/// Single-use `ws_ticket` lifetime in seconds (`docs/02 §3.2`).
+pub const WS_TICKET_TTL_SECS: u64 = 15;
+
+/// Pairing window lifetime in seconds (`docs/02 §3.1`).
+pub const PAIRING_CODE_TTL_SECS: u64 = 60;
+
+/// Maximum consecutive wrong pairing code attempts before immediate invalidation (`docs/02 §3.1`).
+pub const PAIRING_MAX_FAILED_ATTEMPTS: u32 = 3;

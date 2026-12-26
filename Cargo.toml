@@ -1,0 +1,68 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mlca-protocol",
+    "crates/mlca-authz",
+    "crates/mlca-authn-web",
+    "crates/mlca-pty",
+    "crates/mlca-daemon",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1.0"
+axum = { version = "0.7", features = ["ws", "macros"] }
+base64 = "0.22"
+ciborium = "0.2"
+clap = { version = "4.5", features = ["derive"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+futures-util = "0.3"
+http = "1.1"
+hyper = { version = "1.4", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1"] }
+if-addrs = "0.13"
+libc = "0.2"
+p256 = { version = "0.13", features = ["ecdsa"] }
+qrcode = { version = "0.14", default-features = false }
+rand = "0.8"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pemfile = "2.1"
+webpki-roots = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2.6"
+tempfile = "3.13"
+thiserror = "1.0"
+tokio = { version = "1.40", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake"] }
+toml = "0.8"
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.10", features = ["v4"] }
+vt100 = "0.15"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+x509-parser = "0.16"
+zeroize = { version = "1.8", features = ["derive"] }
+
+# Internal crates
+mlca-protocol = { path = "crates/mlca-protocol" }
+mlca-authz = { path = "crates/mlca-authz" }
+mlca-authn-web = { path = "crates/mlca-authn-web" }
+mlca-pty = { path = "crates/mlca-pty" }

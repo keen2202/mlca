@@ -1,0 +1,49 @@
+[package]
+name = "mlca-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mlca"
+path = "src/main.rs"
+
+[features]
+default = []
+test-support = ["mlca-authn-web/test-support"]
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+http.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+mlca-authn-web.workspace = true
+mlca-authz.workspace = true
+mlca-protocol.workspace = true
+mlca-pty.workspace = true
+qrcode.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+mlca-authn-web = { path = "../mlca-authn-web", features = ["test-support"] }
+rcgen.workspace = true
+tempfile.workspace = true
+tokio-tungstenite.workspace = true

@@ -1,0 +1,860 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+pub const DEFAULT_SESSION_IDLE_TTL_SECS: u64 = 7200;
+pub const DEFAULT_SESSION_ABS_TTL_SECS: u64 = 43200;
+pub const DEFAULT_LISTEN_PORT: u16 = 8443;
+pub const DEFAULT_MEMORY_RING_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+pub const MIN_MEMORY_RING_BUFFER_BYTES: usize = 64 * 1024;
+pub const MAX_MEMORY_RING_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_BROWSER_IDLE_CLEAR_SECS: u64 = 120;
+
+/// Workspace-scoped permission roles (`docs/02 §4.1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspacePerm {
+    View,
+    Write,
+    Manage,
+}
+
+impl WorkspacePerm {
+    pub fn parse_csv(input: &str) -> Result<Vec<Self>, ConfigError> {
+        let mut set = Vec::new();
+        for part in input.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let perm = match trimmed {
+                "view" => Self::View,
+                "write" => Self::Write,
+                "manage" => Self::Manage,
+                other => {
+                    return Err(ConfigError::InvalidValue {
+                        field: "perms".into(),
+                        reason: format!("unknown permission '{other}', expected view|write|manage"),
+                    });
+                }
+            };
+            if !set.contains(&perm) {
+                set.push(perm);
+            }
+        }
+        if set.is_empty() {
+            return Err(ConfigError::InvalidValue {
+                field: "perms".into(),
+                reason: "at least one permission must be specified".into(),
+            });
+        }
+        // `write` and `manage` implicitly include `view` (`docs/02 §4.1`).
+        if (set.contains(&Self::Write) || set.contains(&Self::Manage))
+            && !set.contains(&Self::View)
+        {
+            set.push(Self::View);
+        }
+        set.sort();
+        Ok(set)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::View => "view",
+            Self::Write => "write",
+            Self::Manage => "manage",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolFamily {
+    Codex,
+    ClaudeCode,
+    Antigravity,
+    Dsh,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceKind {
+    Wsl2,
+    Local,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MlcaConfig {
+    #[serde(default)]
+    pub security: SecurityConfig,
+    pub network: NetworkConfig,
+    #[serde(default)]
+    pub privacy: PrivacyConfig,
+    #[serde(default)]
+    pub hygiene: HygieneConfig,
+    #[serde(default)]
+    pub workspaces: Vec<WorkspaceConfig>,
+    #[serde(default)]
+    pub tools: Vec<ToolConfig>,
+    #[serde(default)]
+    pub extensions: ExtensionsConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityConfig {
+    #[serde(default = "default_true")]
+    pub refuse_privileged_execution: bool,
+    #[serde(default = "default_idle_ttl")]
+    pub session_idle_ttl_secs: u64,
+    #[serde(default = "default_abs_ttl")]
+    pub session_abs_ttl_secs: u64,
+    /// Optional state directory for trusted device registry and local Admin IPC socket/pipe.
+    #[serde(default)]
+    pub data_dir: Option<PathBuf>,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            refuse_privileged_execution: true,
+            session_idle_ttl_secs: DEFAULT_SESSION_IDLE_TTL_SECS,
+            session_abs_ttl_secs: DEFAULT_SESSION_ABS_TTL_SECS,
+            data_dir: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkConfig {
+    #[serde(default = "default_listen_port")]
+    pub listen_port: u16,
+    pub tailnet_fqdn: String,
+    pub tls_cert_path: PathBuf,
+    pub tls_key_path: PathBuf,
+    #[serde(default)]
+    pub allowed_tailscale_users: Vec<String>,
+}
+
+impl NetworkConfig {
+    /// Expected strict `Origin` header value (`docs/02 §3.1`).
+    pub fn expected_origin(&self) -> String {
+        if self.listen_port == 443 {
+            format!("https://{}", self.tailnet_fqdn)
+        } else {
+            format!("https://{}:{}", self.tailnet_fqdn, self.listen_port)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivacyConfig {
+    #[serde(default = "default_ring_buffer_bytes")]
+    pub memory_ring_buffer_bytes: usize,
+    #[serde(default = "default_browser_idle_clear_secs")]
+    pub browser_idle_clear_secs: u64,
+}
+
+impl Default for PrivacyConfig {
+    fn default() -> Self {
+        Self {
+            memory_ring_buffer_bytes: DEFAULT_MEMORY_RING_BUFFER_BYTES,
+            browser_idle_clear_secs: DEFAULT_BROWSER_IDLE_CLEAR_SECS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HygieneConfig {
+    #[serde(default = "default_true")]
+    pub warn_on_tailscale_exit_node: bool,
+}
+
+impl Default for HygieneConfig {
+    fn default() -> Self {
+        Self {
+            warn_on_tailscale_exit_node: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceConfig {
+    pub id: String,
+    pub display_name: String,
+    pub kind: WorkspaceKind,
+    #[serde(default)]
+    pub distro: Option<String>,
+    #[serde(default)]
+    pub wsl_user: Option<String>,
+    pub cwd: String,
+}
+
+impl WorkspaceConfig {
+    pub fn environment_label(&self) -> String {
+        match self.kind {
+            WorkspaceKind::Wsl2 => format!(
+                "wsl2:{} (user: {})",
+                self.distro.as_deref().unwrap_or("unknown"),
+                self.wsl_user.as_deref().unwrap_or("unknown")
+            ),
+            WorkspaceKind::Local => "local".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolConfig {
+    pub id: String,
+    pub display_name: String,
+    pub family: ToolFamily,
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub allowed_workspaces: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionsConfig {
+    #[serde(default)]
+    pub readonly_transcript_adapter: bool,
+    #[serde(default)]
+    pub status_only_notification: bool,
+    #[serde(default)]
+    pub dsh_official_web_forward: bool,
+    #[serde(default)]
+    pub single_window_preview: bool,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ConfigError {
+    #[error("failed to read config file: {0}")]
+    Io(String),
+    #[error("failed to parse TOML config: {0}")]
+    Parse(String),
+    #[error("refuse_privileged_execution must remain true; privileged daemon execution is prohibited")]
+    PrivilegedExecutionForbidden,
+    #[error("invalid configuration value for '{field}': {reason}")]
+    InvalidValue { field: String, reason: String },
+    #[error("WSL2 workspace '{workspace_id}' requires a valid non-root wsl_user: {reason}")]
+    InvalidWslUser {
+        workspace_id: String,
+        reason: String,
+    },
+    #[error("WSL2 workspace '{workspace_id}' requires a valid distro name")]
+    MissingWslDistro { workspace_id: String },
+    #[error("duplicate {kind} id '{id}'")]
+    DuplicateId { kind: &'static str, id: String },
+    #[error("tool '{tool_id}' references unknown workspace '{workspace_id}'")]
+    UnknownWorkspaceRef {
+        tool_id: String,
+        workspace_id: String,
+    },
+    #[error("extension '{0}' is disabled in Stage 1 MVP and cannot be enabled")]
+    Stage1ExtensionDisallowed(&'static str),
+}
+
+impl MlcaConfig {
+    pub fn from_file(path: &Path) -> Result<Self, ConfigError> {
+        let raw = std::fs::read_to_string(path).map_err(|e| ConfigError::Io(e.to_string()))?;
+        Self::parse_and_validate(&raw)
+    }
+
+    pub fn parse_and_validate(raw_toml: &str) -> Result<Self, ConfigError> {
+        let cfg: Self = toml::from_str(raw_toml).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        // 1. Security
+        if !self.security.refuse_privileged_execution {
+            return Err(ConfigError::PrivilegedExecutionForbidden);
+        }
+        if self.security.session_idle_ttl_secs == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "security.session_idle_ttl_secs".into(),
+                reason: "must be > 0".into(),
+            });
+        }
+        if self.security.session_abs_ttl_secs == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "security.session_abs_ttl_secs".into(),
+                reason: "must be > 0".into(),
+            });
+        }
+        if self.security.session_idle_ttl_secs > self.security.session_abs_ttl_secs {
+            return Err(ConfigError::InvalidValue {
+                field: "security.session_idle_ttl_secs".into(),
+                reason: "must be <= security.session_abs_ttl_secs".into(),
+            });
+        }
+
+        // 2. Network
+        if self.network.listen_port == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "network.listen_port".into(),
+                reason: "must be in 1..=65535".into(),
+            });
+        }
+        validate_hostname(&self.network.tailnet_fqdn)?;
+        if self.network.tls_cert_path.as_os_str().is_empty() {
+            return Err(ConfigError::InvalidValue {
+                field: "network.tls_cert_path".into(),
+                reason: "must not be empty".into(),
+            });
+        }
+        if self.network.tls_key_path.as_os_str().is_empty() {
+            return Err(ConfigError::InvalidValue {
+                field: "network.tls_key_path".into(),
+                reason: "must not be empty".into(),
+            });
+        }
+
+        // 3. Privacy
+        if self.privacy.memory_ring_buffer_bytes < MIN_MEMORY_RING_BUFFER_BYTES
+            || self.privacy.memory_ring_buffer_bytes > MAX_MEMORY_RING_BUFFER_BYTES
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "privacy.memory_ring_buffer_bytes".into(),
+                reason: format!(
+                    "must be between {MIN_MEMORY_RING_BUFFER_BYTES} and {MAX_MEMORY_RING_BUFFER_BYTES}"
+                ),
+            });
+        }
+        if self.privacy.browser_idle_clear_secs == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "privacy.browser_idle_clear_secs".into(),
+                reason: "must be > 0".into(),
+            });
+        }
+
+        // 4. Workspaces
+        if self.workspaces.is_empty() {
+            return Err(ConfigError::InvalidValue {
+                field: "workspaces".into(),
+                reason: "at least one pre-registered workspace is required".into(),
+            });
+        }
+        let mut ws_ids = HashSet::new();
+        for ws in &self.workspaces {
+            validate_identifier("workspaces.id", &ws.id)?;
+            if !ws_ids.insert(ws.id.as_str()) {
+                return Err(ConfigError::DuplicateId {
+                    kind: "workspace",
+                    id: ws.id.clone(),
+                });
+            }
+            if ws.display_name.trim().is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    field: format!("workspaces[{}].display_name", ws.id),
+                    reason: "must not be empty".into(),
+                });
+            }
+            if ws.cwd.trim().is_empty() || ws.cwd.contains('\0') {
+                return Err(ConfigError::InvalidValue {
+                    field: format!("workspaces[{}].cwd", ws.id),
+                    reason: "must be a valid non-empty path".into(),
+                });
+            }
+            match ws.kind {
+                WorkspaceKind::Wsl2 => {
+                    match ws.distro.as_deref() {
+                        Some(d)
+                            if !d.trim().is_empty()
+                                && !d.starts_with('-')
+                                && !d.chars().any(|c| c.is_whitespace() || c == '\0') => {}
+                        _ => {
+                            return Err(ConfigError::MissingWslDistro {
+                                workspace_id: ws.id.clone(),
+                            });
+                        }
+                    }
+                    if !ws.cwd.starts_with('/') {
+                        return Err(ConfigError::InvalidValue {
+                            field: format!("workspaces[{}].cwd", ws.id),
+                            reason:
+                                "WSL2 workspace cwd must be an absolute Linux path starting with '/'"
+                                    .into(),
+                        });
+                    }
+                    validate_wsl_user(&ws.id, ws.wsl_user.as_deref())?;
+                }
+                WorkspaceKind::Local => {
+                    if ws.distro.is_some() {
+                        return Err(ConfigError::InvalidValue {
+                            field: format!("workspaces[{}].distro", ws.id),
+                            reason: "distro is only valid for kind = \"wsl2\"".into(),
+                        });
+                    }
+                    if ws.wsl_user.is_some() {
+                        return Err(ConfigError::InvalidValue {
+                            field: format!("workspaces[{}].wsl_user", ws.id),
+                            reason: "wsl_user is only valid for kind = \"wsl2\"".into(),
+                        });
+                    }
+                    if !is_absolute_host_path(&ws.cwd) {
+                        return Err(ConfigError::InvalidValue {
+                            field: format!("workspaces[{}].cwd", ws.id),
+                            reason: "local workspace cwd must be an absolute Unix ('/...') or Windows ('C:\\...' / 'C:/...') path".into(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 5. Tools
+        if self.tools.is_empty() {
+            return Err(ConfigError::InvalidValue {
+                field: "tools".into(),
+                reason: "at least one pre-registered tool is required".into(),
+            });
+        }
+        let mut tool_ids = HashSet::new();
+        for tool in &self.tools {
+            validate_identifier("tools.id", &tool.id)?;
+            if !tool_ids.insert(tool.id.as_str()) {
+                return Err(ConfigError::DuplicateId {
+                    kind: "tool",
+                    id: tool.id.clone(),
+                });
+            }
+            if tool.display_name.trim().is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    field: format!("tools[{}].display_name", tool.id),
+                    reason: "must not be empty".into(),
+                });
+            }
+            if tool.program.trim().is_empty()
+                || tool.program.contains('\0')
+                || tool.program.contains('\n')
+                || tool.program.contains('\r')
+            {
+                return Err(ConfigError::InvalidValue {
+                    field: format!("tools[{}].program", tool.id),
+                    reason: "must be a valid executable path without NUL or newlines".into(),
+                });
+            }
+            for arg in &tool.args {
+                if arg.contains('\0') {
+                    return Err(ConfigError::InvalidValue {
+                        field: format!("tools[{}].args", tool.id),
+                        reason: "arguments must not contain NUL bytes".into(),
+                    });
+                }
+            }
+            if tool.allowed_workspaces.is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    field: format!("tools[{}].allowed_workspaces", tool.id),
+                    reason: "must reference at least one workspace".into(),
+                });
+            }
+            for ws_id in &tool.allowed_workspaces {
+                if !ws_ids.contains(ws_id.as_str()) {
+                    return Err(ConfigError::UnknownWorkspaceRef {
+                        tool_id: tool.id.clone(),
+                        workspace_id: ws_id.clone(),
+                    });
+                }
+            }
+        }
+
+        // 6. Stage 1 Extensions Hard Gate (`docs/05 §3.1`, `docs/06 §1`)
+        if self.extensions.readonly_transcript_adapter {
+            return Err(ConfigError::Stage1ExtensionDisallowed(
+                "readonly_transcript_adapter",
+            ));
+        }
+        if self.extensions.status_only_notification {
+            return Err(ConfigError::Stage1ExtensionDisallowed(
+                "status_only_notification",
+            ));
+        }
+        if self.extensions.dsh_official_web_forward {
+            return Err(ConfigError::Stage1ExtensionDisallowed(
+                "dsh_official_web_forward",
+            ));
+        }
+        if self.extensions.single_window_preview {
+            return Err(ConfigError::Stage1ExtensionDisallowed(
+                "single_window_preview",
+            ));
+        }
+
+        Ok(())
+    }
+
+    pub fn workspace(&self, workspace_id: &str) -> Option<&WorkspaceConfig> {
+        self.workspaces.iter().find(|w| w.id == workspace_id)
+    }
+
+    pub fn tool(&self, tool_id: &str) -> Option<&ToolConfig> {
+        self.tools.iter().find(|t| t.id == tool_id)
+    }
+}
+
+/// Strictly validates `wsl_user` at config load time (`docs/02 §1.1`, `docs/01 §4.2`).
+/// Rejects missing, empty, `"root"` (any casing), `"0"`, any purely-numeric UID string,
+/// leading hyphens, whitespace, or non-POSIX characters.
+pub fn validate_wsl_user(workspace_id: &str, user: Option<&str>) -> Result<(), ConfigError> {
+    let Some(raw) = user else {
+        return Err(ConfigError::InvalidWslUser {
+            workspace_id: workspace_id.to_owned(),
+            reason: "wsl_user field is required for kind = \"wsl2\"".into(),
+        });
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed != raw {
+        return Err(ConfigError::InvalidWslUser {
+            workspace_id: workspace_id.to_owned(),
+            reason: "wsl_user must be non-empty without surrounding whitespace".into(),
+        });
+    }
+    if raw.eq_ignore_ascii_case("root") {
+        return Err(ConfigError::InvalidWslUser {
+            workspace_id: workspace_id.to_owned(),
+            reason: "'root' is strictly forbidden".into(),
+        });
+    }
+    if raw == "0" || raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ConfigError::InvalidWslUser {
+            workspace_id: workspace_id.to_owned(),
+            reason: "numeric UID / '0' is forbidden; specify an explicit non-root username".into(),
+        });
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() > 32 {
+        return Err(ConfigError::InvalidWslUser {
+            workspace_id: workspace_id.to_owned(),
+            reason: "username exceeds 32 characters".into(),
+        });
+    }
+    let first_ok = bytes[0].is_ascii_lowercase() || bytes[0] == b'_';
+    let rest_ok = bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+    if !first_ok || !rest_ok {
+        return Err(ConfigError::InvalidWslUser {
+            workspace_id: workspace_id.to_owned(),
+            reason: format!("'{raw}' is not a valid POSIX non-root username"),
+        });
+    }
+    Ok(())
+}
+
+fn is_absolute_host_path(path: &str) -> bool {
+    if path.starts_with('/') {
+        return true;
+    }
+    let bytes = path.as_bytes();
+    // Windows drive-letter absolute path (`C:\...` or `C:/...`)
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn validate_identifier(field: &str, id: &str) -> Result<(), ConfigError> {
+    if id.is_empty() || id.len() > 64 {
+        return Err(ConfigError::InvalidValue {
+            field: field.into(),
+            reason: "identifier length must be 1..=64".into(),
+        });
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(ConfigError::InvalidValue {
+            field: field.into(),
+            reason: format!("identifier '{id}' may only contain [a-zA-Z0-9_-]"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_hostname(fqdn: &str) -> Result<(), ConfigError> {
+    if fqdn.is_empty() || fqdn.len() > 253 {
+        return Err(ConfigError::InvalidValue {
+            field: "network.tailnet_fqdn".into(),
+            reason: "must be a non-empty hostname (<= 253 chars)".into(),
+        });
+    }
+    if fqdn.contains("://")
+        || fqdn.contains('/')
+        || fqdn.contains(':')
+        || fqdn.starts_with('.')
+        || fqdn.ends_with('.')
+        || fqdn.contains("..")
+    {
+        return Err(ConfigError::InvalidValue {
+            field: "network.tailnet_fqdn".into(),
+            reason: "must be a bare DNS hostname without scheme, port, or path".into(),
+        });
+    }
+    for label in fqdn.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "network.tailnet_fqdn".into(),
+                reason: format!("invalid DNS label '{label}'"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_idle_ttl() -> u64 {
+    DEFAULT_SESSION_IDLE_TTL_SECS
+}
+fn default_abs_ttl() -> u64 {
+    DEFAULT_SESSION_ABS_TTL_SECS
+}
+fn default_listen_port() -> u16 {
+    DEFAULT_LISTEN_PORT
+}
+fn default_ring_buffer_bytes() -> usize {
+    DEFAULT_MEMORY_RING_BUFFER_BYTES
+}
+fn default_browser_idle_clear_secs() -> u64 {
+    DEFAULT_BROWSER_IDLE_CLEAR_SECS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DOCS_06_STANDARD_CONFIG: &str = r#"
+[security]
+refuse_privileged_execution = true
+session_idle_ttl_secs = 7200
+session_abs_ttl_secs  = 43200
+
+[network]
+listen_port = 8443
+tailnet_fqdn  = "workstation.tailnet-example.ts.net"
+tls_cert_path = "C:/Users/dev/.config/mlca/certs/workstation.tailnet-example.ts.net.crt"
+tls_key_path  = "C:/Users/dev/.config/mlca/certs/workstation.tailnet-example.ts.net.key"
+allowed_tailscale_users = []
+
+[privacy]
+memory_ring_buffer_bytes = 2097152
+browser_idle_clear_secs = 120
+
+[hygiene]
+warn_on_tailscale_exit_node = true
+
+[[workspaces]]
+id = "mlca-main"
+display_name = "MLCA 项目 (WSL2 Ubuntu-24.04)"
+kind = "wsl2"
+distro = "Ubuntu-24.04"
+wsl_user = "dev"
+cwd = "/home/dev/workspace/mlca"
+
+[[tools]]
+id = "codex-wsl"
+display_name = "OpenAI Codex CLI"
+family = "codex"
+program = "/home/dev/.local/bin/codex"
+args = []
+allowed_workspaces = ["mlca-main"]
+
+[extensions]
+readonly_transcript_adapter = false
+status_only_notification    = false
+dsh_official_web_forward    = false
+single_window_preview       = false
+"#;
+
+    #[test]
+    fn parses_docs_06_example_verbatim() {
+        let cfg = MlcaConfig::parse_and_validate(DOCS_06_STANDARD_CONFIG).unwrap();
+        assert_eq!(cfg.network.listen_port, 8443);
+        assert_eq!(
+            cfg.network.expected_origin(),
+            "https://workstation.tailnet-example.ts.net:8443"
+        );
+        assert_eq!(cfg.workspaces.len(), 1);
+        assert_eq!(cfg.workspaces[0].wsl_user.as_deref(), Some("dev"));
+        assert_eq!(cfg.tools[0].family, ToolFamily::Codex);
+    }
+
+    #[test]
+    fn rejects_missing_or_root_wsl_user() {
+        // Missing wsl_user
+        let missing = DOCS_06_STANDARD_CONFIG.replace(r#"wsl_user = "dev""#, "");
+        assert!(matches!(
+            MlcaConfig::parse_and_validate(&missing),
+            Err(ConfigError::InvalidWslUser { .. })
+        ));
+
+        // wsl_user = "root"
+        let root = DOCS_06_STANDARD_CONFIG.replace(r#"wsl_user = "dev""#, r#"wsl_user = "root""#);
+        assert!(matches!(
+            MlcaConfig::parse_and_validate(&root),
+            Err(ConfigError::InvalidWslUser { .. })
+        ));
+
+        // wsl_user = "ROOT"
+        let root_upper =
+            DOCS_06_STANDARD_CONFIG.replace(r#"wsl_user = "dev""#, r#"wsl_user = "ROOT""#);
+        assert!(matches!(
+            MlcaConfig::parse_and_validate(&root_upper),
+            Err(ConfigError::InvalidWslUser { .. })
+        ));
+
+        // wsl_user = "0"
+        let zero = DOCS_06_STANDARD_CONFIG.replace(r#"wsl_user = "dev""#, r#"wsl_user = "0""#);
+        assert!(matches!(
+            MlcaConfig::parse_and_validate(&zero),
+            Err(ConfigError::InvalidWslUser { .. })
+        ));
+
+        // wsl_user = ""
+        let empty = DOCS_06_STANDARD_CONFIG.replace(r#"wsl_user = "dev""#, r#"wsl_user = """#);
+        assert!(matches!(
+            MlcaConfig::parse_and_validate(&empty),
+            Err(ConfigError::InvalidWslUser { .. })
+        ));
+
+        // Option injection wsl_user = "--exec"
+        let flag =
+            DOCS_06_STANDARD_CONFIG.replace(r#"wsl_user = "dev""#, r#"wsl_user = "--exec""#);
+        assert!(matches!(
+            MlcaConfig::parse_and_validate(&flag),
+            Err(ConfigError::InvalidWslUser { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_privileged_execution_override_and_stage3_extensions() {
+        let priv_false = DOCS_06_STANDARD_CONFIG.replace(
+            "refuse_privileged_execution = true",
+            "refuse_privileged_execution = false",
+        );
+        assert_eq!(
+            MlcaConfig::parse_and_validate(&priv_false),
+            Err(ConfigError::PrivilegedExecutionForbidden)
+        );
+
+        let ext_true = DOCS_06_STANDARD_CONFIG.replace(
+            "readonly_transcript_adapter = false",
+            "readonly_transcript_adapter = true",
+        );
+        assert_eq!(
+            MlcaConfig::parse_and_validate(&ext_true),
+            Err(ConfigError::Stage1ExtensionDisallowed(
+                "readonly_transcript_adapter"
+            ))
+        );
+    }
+
+    #[test]
+    fn workspace_perm_csv_implies_view() {
+        assert_eq!(
+            WorkspacePerm::parse_csv("write").unwrap(),
+            vec![WorkspacePerm::View, WorkspacePerm::Write]
+        );
+        assert_eq!(
+            WorkspacePerm::parse_csv("view,write,manage").unwrap(),
+            vec![
+                WorkspacePerm::View,
+                WorkspacePerm::Write,
+                WorkspacePerm::Manage
+            ]
+        );
+        assert!(WorkspacePerm::parse_csv("admin").is_err());
+    }
+
+    #[test]
+    fn validates_stage2_local_linux_and_windows_workspaces_and_all_cli_families() {
+        let stage2_cfg = r#"
+[network]
+tailnet_fqdn = "devbox.tailnet-example.ts.net"
+tls_cert_path = "/home/dev/.config/mlca/certs/devbox.crt"
+tls_key_path = "/home/dev/.config/mlca/certs/devbox.key"
+
+[[workspaces]]
+id = "linux-repo"
+display_name = "Remote Linux Repo"
+kind = "local"
+cwd = "/home/dev/workspace/app"
+
+[[workspaces]]
+id = "win-native"
+display_name = "Windows Native Repo"
+kind = "local"
+cwd = "C:/Users/dev/workspace/app"
+
+[[tools]]
+id = "codex"
+display_name = "OpenAI Codex"
+family = "codex"
+program = "/home/dev/.local/bin/codex"
+allowed_workspaces = ["linux-repo"]
+
+[[tools]]
+id = "claude"
+display_name = "Claude Code"
+family = "claude-code"
+program = "/home/dev/.local/bin/claude"
+allowed_workspaces = ["linux-repo"]
+
+[[tools]]
+id = "agy"
+display_name = "Google Antigravity"
+family = "antigravity"
+program = "/home/dev/.local/bin/agy"
+allowed_workspaces = ["linux-repo", "win-native"]
+
+[[tools]]
+id = "dsh"
+display_name = "DeepSeek Harness"
+family = "dsh"
+program = "/home/dev/.local/bin/dsh"
+allowed_workspaces = ["linux-repo"]
+"#;
+        let parsed = MlcaConfig::parse_and_validate(stage2_cfg).unwrap();
+        assert_eq!(parsed.workspaces.len(), 2);
+        assert_eq!(parsed.tools.len(), 4);
+        assert_eq!(parsed.tools[1].family, ToolFamily::ClaudeCode);
+        assert_eq!(parsed.tools[2].family, ToolFamily::Antigravity);
+        assert_eq!(parsed.tools[3].family, ToolFamily::Dsh);
+
+        // Relative cwd on local workspace MUST be rejected
+        let rel_cwd = stage2_cfg.replace(r#"cwd = "/home/dev/workspace/app""#, r#"cwd = "relative/path""#);
+        assert!(matches!(
+            MlcaConfig::parse_and_validate(&rel_cwd),
+            Err(ConfigError::InvalidValue { .. })
+        ));
+
+        // wsl_user on kind="local" MUST be rejected
+        let local_with_wsl_user = stage2_cfg.replace(
+            "kind = \"local\"\ncwd = \"/home/dev/workspace/app\"",
+            "kind = \"local\"\nwsl_user = \"dev\"\ncwd = \"/home/dev/workspace/app\"",
+        );
+        assert!(matches!(
+            MlcaConfig::parse_and_validate(&local_with_wsl_user),
+            Err(ConfigError::InvalidValue { .. })
+        ));
+    }
+}
