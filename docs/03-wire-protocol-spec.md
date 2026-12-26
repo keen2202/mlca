@@ -148,7 +148,17 @@ Byte 9       : status (u8)
                  0x06 = AmbiguousPartial     (写入中途遭遇 I/O 中断或抢占，可能已部分写入：前端必须标为‘未知’且禁止补发！)
 ```
 
-#### (6) `0xFE PING` 与 `0xFF PONG`（9 字节定长应用层保活心跳帧）
+#### (6) `0x20 PLUGIN_READONLY`（14 字节定长头 + 单向只读扩展负载，仅服务端 -> 客户端）
+
+```text
+Byte 0       : 0x20 (PLUGIN_READONLY)
+Byte 1..4    : stream_id (u32 BE)     -- 关联当次 `transcript.read` RPC 请求的流编号
+Byte 5..12   : byte_offset (u64 BE)   -- 当前只读切片在目标文件内的起始字节偏移
+Byte 13      : flags (u8)             -- Bit 0: 1=已达文件末尾 (EOF) / 0=仍有后续内容
+Byte 14..N   : readonly_bytes         -- 只读日志字节切片 (单帧上限 2 MiB；客户端若反向发送 0x20 将被 4408 断开)
+```
+
+#### (7) `0xFE PING` 与 `0xFF PONG`（9 字节定长应用层保活心跳帧）
 
 ```text
 Byte 0       : 0xFE (PING) 或 0xFF (PONG)
@@ -238,6 +248,8 @@ export interface SessionSummary {
 | `session.release_write` | Client -> Server | 目标工作区 `write` | `{ sessionId }` | 清空自身待写队列并退回只读观察模式 |
 | `session.resize` | Client -> Server | **`write` + 当前写者** | `{ sessionId, leaseEpoch, cols, rows, pixelW?, pixelH? }` | 仅当 `leaseEpoch` 匹配时更新尺寸、推进 `screen_gen`、重新进入 `SyncPending` 下发最新快照并同步观察者，返回 `{ cols, rows, screenGen, writerState, syncWireSeq? }` |
 | `session.close` | Client -> Server | 目标工作区 **`manage`** | `{ sessionId }` | 终止托管进程组并清零重置内存 `RingBuffer` 与 `vt100` 屏幕矩阵 |
+| `transcript.list` | Client -> Server | 目标工作区 `view`（且需启用 `readonly_transcript_adapter`） | `{ workspaceId }` | 列出本地工作区内通过 `canonicalize()` 与敏感凭证黑名单过滤的安全只读日志文件 |
+| `transcript.read` | Client -> Server | 目标工作区 `view`（且需启用 `readonly_transcript_adapter`） | `{ workspaceId, relativePath, byteOffset?, maxBytes? }` | 校验符号链接未越界且非敏感凭证文件后，通过 `0x20 PLUGIN_READONLY` 单向帧下发只读切片并返回 `{ streamId, byteOffset, byteLen, totalSizeBytes, eof }` |
 | `auth.expiring_soon` | Server -> Client | 服务端推送 | `{ expiresInSecs }` | 提醒前端在到期断连前引导用户调用 `POST /v1/auth/reassert` 续期 |
 | `auth.session_updated` | Server -> Client | 服务端推送 | `{ sessionExpiresAtMs }` | 在活跃操作顺延 `idle_ttl` 或完成 `reassert` 后同步最新票据截止时间戳 |
 | `catalog.updated` | Server -> Client | 服务端推送 | `CatalogListResult` | 在线更新设备工作区/权限（`mlca devices update`）或检测到 Exit Node 状态变更时即时推送最新可见目录与角色 |

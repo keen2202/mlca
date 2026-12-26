@@ -6,6 +6,8 @@ members = [
     "crates/mlca-authn-web",
     "crates/mlca-pty",
     "crates/mlca-daemon",
+    "modules-staged/notify-status-only",
+    "modules-staged/adapter-readonly-transcript",
 ]
 
 [workspace.package]
@@ -68,3 +70,5 @@ mlca-protocol = { path = "crates/mlca-protocol" }
 mlca-authz = { path = "crates/mlca-authz" }
 mlca-authn-web = { path = "crates/mlca-authn-web" }
 mlca-pty = { path = "crates/mlca-pty" }
+mlca-notify-status-only = { path = "modules-staged/notify-status-only" }
+mlca-adapter-readonly-transcript = { path = "modules-staged/adapter-readonly-transcript" }

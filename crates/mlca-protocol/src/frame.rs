@@ -6,12 +6,14 @@ pub const PTY_STDIN_HEADER_LEN: usize = 18;
 pub const SCREEN_SNAPSHOT_HEADER_LEN: usize = 34;
 pub const FLOW_ACK_FRAME_LEN: usize = 13;
 pub const INPUT_ACK_FRAME_LEN: usize = 10;
+pub const PLUGIN_READONLY_HEADER_LEN: usize = 14;
 pub const HEARTBEAT_FRAME_LEN: usize = 9;
 
 /// Defensive maximum payload bounds to prevent OOM DoS on binary WebSocket frames.
 pub const MAX_DISPLAY_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_STDIN_PAYLOAD_BYTES: usize = 1 * 1024 * 1024;
 pub const MAX_CONTROL_RPC_PAYLOAD_BYTES: usize = 1 * 1024 * 1024;
+pub const MAX_PLUGIN_READONLY_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
 
 /// Wire frame type discriminant (Byte 0 of every WebSocket binary message).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -23,6 +25,7 @@ pub enum FrameType {
     FlowAck = 0x04,
     InputAck = 0x05,
     ControlRpc = 0x10,
+    PluginReadonly = 0x20,
     Ping = 0xFE,
     Pong = 0xFF,
 }
@@ -38,6 +41,7 @@ impl TryFrom<u8> for FrameType {
             0x04 => Ok(Self::FlowAck),
             0x05 => Ok(Self::InputAck),
             0x10 => Ok(Self::ControlRpc),
+            0x20 => Ok(Self::PluginReadonly),
             0xFE => Ok(Self::Ping),
             0xFF => Ok(Self::Pong),
             other => Err(FrameError::UnknownFrameType(other)),
@@ -144,6 +148,35 @@ impl SnapshotFlags {
     }
 }
 
+/// Bitflags carried in Byte 13 of `0x20 PLUGIN_READONLY` (`docs/05 §3.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct PluginReadonlyFlags(u8);
+
+impl PluginReadonlyFlags {
+    pub const EOF: u8 = 0x01;
+    const VALID_MASK: u8 = Self::EOF;
+
+    pub const fn new(eof: bool) -> Self {
+        Self(if eof { Self::EOF } else { 0 })
+    }
+
+    pub const fn from_bits(bits: u8) -> Result<Self, FrameError> {
+        if bits & !Self::VALID_MASK != 0 {
+            Err(FrameError::InvalidPluginReadonlyFlags(bits))
+        } else {
+            Ok(Self(bits))
+        }
+    }
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub const fn is_eof(self) -> bool {
+        (self.0 & Self::EOF) != 0
+    }
+}
+
 /// Decoded MLCA Wire Protocol v1 binary frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireFrame {
@@ -189,6 +222,14 @@ pub enum WireFrame {
     ControlRpc {
         json: String,
     },
+    /// `0x20 PLUGIN_READONLY`: unidirectional server -> client read-only payload (`docs/05 §3.2`).
+    /// 14-byte header (`[0x20, stream_id: u32 BE, byte_offset: u64 BE, flags: u8]`) + read-only slice.
+    PluginReadonly {
+        stream_id: u32,
+        byte_offset: u64,
+        flags: PluginReadonlyFlags,
+        payload: Vec<u8>,
+    },
     /// `0xFE PING`: fixed 9-byte keepalive ping.
     Ping {
         timestamp_ms: u64,
@@ -229,6 +270,8 @@ pub enum FrameError {
     InvalidInputAckStatus(u8),
     #[error("invalid SCREEN_SNAPSHOT flags byte: 0x{0:02x}")]
     InvalidSnapshotFlags(u8),
+    #[error("invalid PLUGIN_READONLY flags byte: 0x{0:02x}")]
+    InvalidPluginReadonlyFlags(u8),
     #[error("invalid UTF-8 in CONTROL_RPC frame")]
     InvalidUtf8,
 }
@@ -242,6 +285,7 @@ impl WireFrame {
             Self::FlowAck { .. } => FrameType::FlowAck,
             Self::InputAck { .. } => FrameType::InputAck,
             Self::ControlRpc { .. } => FrameType::ControlRpc,
+            Self::PluginReadonly { .. } => FrameType::PluginReadonly,
             Self::Ping { .. } => FrameType::Ping,
             Self::Pong { .. } => FrameType::Pong,
         }
@@ -330,6 +374,20 @@ impl WireFrame {
                 let mut buf = Vec::with_capacity(1 + json.len());
                 buf.push(FrameType::ControlRpc as u8);
                 buf.extend_from_slice(json.as_bytes());
+                buf
+            }
+            Self::PluginReadonly {
+                stream_id,
+                byte_offset,
+                flags,
+                payload,
+            } => {
+                let mut buf = Vec::with_capacity(PLUGIN_READONLY_HEADER_LEN + payload.len());
+                buf.push(FrameType::PluginReadonly as u8);
+                buf.extend_from_slice(&stream_id.to_be_bytes());
+                buf.extend_from_slice(&byte_offset.to_be_bytes());
+                buf.push(flags.bits());
+                buf.extend_from_slice(payload);
                 buf
             }
             Self::Ping { timestamp_ms } => {
@@ -494,6 +552,33 @@ impl WireFrame {
                     std::str::from_utf8(&data[1..]).map_err(|_| FrameError::InvalidUtf8)?;
                 Ok(Self::ControlRpc {
                     json: json.to_owned(),
+                })
+            }
+            FrameType::PluginReadonly => {
+                if data.len() < PLUGIN_READONLY_HEADER_LEN {
+                    return Err(FrameError::TooShort {
+                        frame_type: data[0],
+                        min_len: PLUGIN_READONLY_HEADER_LEN,
+                        actual_len: data.len(),
+                    });
+                }
+                let payload_len = data.len() - PLUGIN_READONLY_HEADER_LEN;
+                if payload_len > MAX_PLUGIN_READONLY_PAYLOAD_BYTES {
+                    return Err(FrameError::PayloadTooLarge {
+                        frame_type: data[0],
+                        actual_len: payload_len,
+                        max_len: MAX_PLUGIN_READONLY_PAYLOAD_BYTES,
+                    });
+                }
+                let stream_id = read_u32_be(data, 1);
+                let byte_offset = read_u64_be(data, 5);
+                let flags = PluginReadonlyFlags::from_bits(data[13])?;
+                let payload = data[PLUGIN_READONLY_HEADER_LEN..].to_vec();
+                Ok(Self::PluginReadonly {
+                    stream_id,
+                    byte_offset,
+                    flags,
+                    payload,
                 })
             }
             FrameType::Ping => {
@@ -750,5 +835,32 @@ mod tests {
             WireFrame::decode(&[0x10, 0xFF, 0xFE]),
             Err(FrameError::InvalidUtf8)
         );
+        // Invalid reserved bit in PLUGIN_READONLY flags
+        let mut bad_ro = vec![0u8; 14];
+        bad_ro[0] = 0x20;
+        bad_ro[13] = 0x02;
+        assert_eq!(
+            WireFrame::decode(&bad_ro),
+            Err(FrameError::InvalidPluginReadonlyFlags(0x02))
+        );
+    }
+
+    #[test]
+    fn plugin_readonly_0x20_exact_byte_layout() {
+        let frame = WireFrame::PluginReadonly {
+            stream_id: 7,
+            byte_offset: 4096,
+            flags: PluginReadonlyFlags::new(true),
+            payload: b"{\"role\":\"assistant\"}\n".to_vec(),
+        };
+        let encoded = frame.encode();
+        assert_eq!(encoded.len(), 14 + 21);
+        assert_eq!(encoded[0], 0x20);
+        assert_eq!(&encoded[1..5], &7u32.to_be_bytes());
+        assert_eq!(&encoded[5..13], &4096u64.to_be_bytes());
+        assert_eq!(encoded[13], 0x01);
+        assert_eq!(&encoded[14..], b"{\"role\":\"assistant\"}\n");
+        let decoded = WireFrame::decode(&encoded).unwrap();
+        assert_eq!(decoded, frame);
     }
 }

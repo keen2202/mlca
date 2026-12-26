@@ -1,5 +1,6 @@
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
+use mlca_adapter_readonly_transcript::{ReadonlyTranscriptAdapter, TranscriptError};
 use mlca_authn_web::http::{BoxWsFuture, WsUpgradeHandler};
 use mlca_authn_web::TailscaleClient;
 use mlca_authz::{
@@ -13,8 +14,8 @@ use mlca_protocol::{
     SessionAttachParams, SessionAttachResult, SessionCloseParams, SessionClosedParams,
     SessionCreateParams, SessionCreateResult, SessionDetachParams, SessionDetachedParams,
     SessionListResult, SessionReleaseWriteParams, SessionResizeParams, SessionResizeResult,
-    WireFrame, WorkspacePerm, WS_CLOSE_DEVICE_REVOKED, WS_CLOSE_PROTOCOL_VIOLATION,
-    WS_CLOSE_SESSION_EXPIRED,
+    TranscriptListParams, TranscriptListResult, TranscriptReadParams, WireFrame, WorkspacePerm,
+    WS_CLOSE_DEVICE_REVOKED, WS_CLOSE_PROTOCOL_VIOLATION, WS_CLOSE_SESSION_EXPIRED,
 };
 use mlca_pty::{SessionError, SessionEvent, SessionManager};
 use std::borrow::Cow;
@@ -33,6 +34,8 @@ pub struct MlcaWsHandler {
     pub auth_registry: Arc<UnifiedAuthRegistry>,
     pub tailscale: Arc<dyn TailscaleClient>,
     pub session_manager: Arc<SessionManager>,
+    /// `None` when `extensions.readonly_transcript_adapter = false` (cold zero-overhead default).
+    pub transcript_adapter: Option<Arc<ReadonlyTranscriptAdapter>>,
 }
 
 impl WsUpgradeHandler for MlcaWsHandler {
@@ -41,10 +44,19 @@ impl WsUpgradeHandler for MlcaWsHandler {
         let auth_registry = Arc::clone(&self.auth_registry);
         let tailscale = Arc::clone(&self.tailscale);
         let session_manager = Arc::clone(&self.session_manager);
+        let transcript_adapter = self.transcript_adapter.clone();
 
         Box::pin(async move {
-            run_ws_connection(config, auth_registry, tailscale, session_manager, conn, socket)
-                .await;
+            run_ws_connection(
+                config,
+                auth_registry,
+                tailscale,
+                session_manager,
+                transcript_adapter,
+                conn,
+                socket,
+            )
+            .await;
         })
     }
 }
@@ -54,6 +66,7 @@ async fn run_ws_connection(
     auth_registry: Arc<UnifiedAuthRegistry>,
     tailscale: Arc<dyn TailscaleClient>,
     session_manager: Arc<SessionManager>,
+    transcript_adapter: Option<Arc<ReadonlyTranscriptAdapter>>,
     mut conn: ActiveConnectionGuard,
     socket: WebSocket,
 ) {
@@ -242,7 +255,11 @@ async fn run_ws_connection(
                             }
                         }
                     }
-                    Ok(SessionEvent::Closed { session_id, workspace_id }) => {
+                    Ok(SessionEvent::Closed {
+                        session_id,
+                        workspace_id,
+                        ..
+                    }) => {
                         if auth_registry
                             .authorize_workspace(
                                 sid_hash,
@@ -359,6 +376,7 @@ async fn run_ws_connection(
                                     &auth_registry,
                                     &tailscale,
                                     &session_manager,
+                                    transcript_adapter.as_deref(),
                                     conn_id,
                                     sid_hash,
                                     &device_id,
@@ -375,7 +393,8 @@ async fn run_ws_connection(
                             }
                             WireFrame::PtyStdout { .. }
                             | WireFrame::ScreenSnapshot { .. }
-                            | WireFrame::InputAck { .. } => {
+                            | WireFrame::InputAck { .. }
+                            | WireFrame::PluginReadonly { .. } => {
                                 // Server-only frame types sent by client -> protocol violation
                                 break Some((WS_CLOSE_PROTOCOL_VIOLATION, "protocol_or_ticket_violation"));
                             }
@@ -422,6 +441,7 @@ async fn handle_rpc_json(
     auth_registry: &Arc<UnifiedAuthRegistry>,
     tailscale: &Arc<dyn TailscaleClient>,
     session_manager: &Arc<SessionManager>,
+    transcript_adapter: Option<&ReadonlyTranscriptAdapter>,
     conn_id: u64,
     sid_hash: mlca_authz::SessionIdHash,
     device_id: &str,
@@ -759,6 +779,97 @@ async fn handle_rpc_json(
                 format!("invalid session.close params: {e}"),
             )),
         },
+        "transcript.list" => {
+            let Some(adapter) = transcript_adapter else {
+                return (
+                    Some(encode_rpc_err(
+                        req.id,
+                        JsonRpcError::with_code_tag(
+                            error_codes::EXTENSION_DISABLED,
+                            "E_EXTENSION_DISABLED",
+                            "readonly_transcript_adapter is disabled",
+                        ),
+                    )),
+                    false,
+                );
+            };
+            match serde_json::from_value::<TranscriptListParams>(req.params) {
+                Ok(params) => match auth_registry.authorize_workspace(
+                    sid_hash,
+                    device_id,
+                    &params.workspace_id,
+                    WorkspacePerm::View,
+                ) {
+                    Ok(_) => match config.workspace(&params.workspace_id) {
+                        Some(ws) => match adapter.list_workspace_transcripts(ws) {
+                            Ok(entries) => Ok(serde_json::to_value(TranscriptListResult {
+                                workspace_id: params.workspace_id,
+                                entries,
+                            })
+                            .unwrap_or_default()),
+                            Err(e) => Err(map_transcript_error(e)),
+                        },
+                        None => Err(JsonRpcError::new(
+                            error_codes::CATALOG_NOT_FOUND,
+                            "workspace not found",
+                        )),
+                    },
+                    Err(e) => Err(map_authz_error(e)),
+                },
+                Err(e) => Err(JsonRpcError::new(
+                    error_codes::INVALID_PARAMS,
+                    format!("invalid transcript.list params: {e}"),
+                )),
+            }
+        }
+        "transcript.read" => {
+            let Some(adapter) = transcript_adapter else {
+                return (
+                    Some(encode_rpc_err(
+                        req.id,
+                        JsonRpcError::with_code_tag(
+                            error_codes::EXTENSION_DISABLED,
+                            "E_EXTENSION_DISABLED",
+                            "readonly_transcript_adapter is disabled",
+                        ),
+                    )),
+                    false,
+                );
+            };
+            match serde_json::from_value::<TranscriptReadParams>(req.params) {
+                Ok(params) => match auth_registry.authorize_workspace(
+                    sid_hash,
+                    device_id,
+                    &params.workspace_id,
+                    WorkspacePerm::View,
+                ) {
+                    Ok(_) => match config.workspace(&params.workspace_id) {
+                        Some(ws) => match adapter.read_transcript_slice(
+                            ws,
+                            &params.relative_path,
+                            params.byte_offset,
+                            params.max_bytes,
+                        ) {
+                            Ok(chunk) => {
+                                // Emit unidirectional downstream `0x20 PLUGIN_READONLY` frame + RPC result.
+                                let _ = out_tx.send(chunk.binary_frame);
+                                Ok(serde_json::to_value(chunk.rpc_result).unwrap_or_default())
+                            }
+                            Err(e) => Err(map_transcript_error(e)),
+                        },
+                        None => Err(JsonRpcError::new(
+                            error_codes::CATALOG_NOT_FOUND,
+                            "workspace not found",
+                        )),
+                    },
+                    Err(e) => Err(map_authz_error(e)),
+                },
+                Err(e) => Err(JsonRpcError::new(
+                    error_codes::INVALID_PARAMS,
+                    format!("invalid transcript.read params: {e}"),
+                )),
+            }
+        }
         other => Err(JsonRpcError::new(
             error_codes::METHOD_NOT_FOUND,
             format!("unknown RPC method '{other}'"),
@@ -838,5 +949,29 @@ fn map_session_error(err: SessionError) -> JsonRpcError {
             JsonRpcError::new(error_codes::INVALID_PARAMS, err.to_string())
         }
         other => JsonRpcError::new(error_codes::INTERNAL_ERROR, other.to_string()),
+    }
+}
+
+fn map_transcript_error(err: TranscriptError) -> JsonRpcError {
+    match err {
+        TranscriptError::NotFound(_) => {
+            JsonRpcError::new(error_codes::TRANSCRIPT_NOT_FOUND, err.to_string())
+        }
+        TranscriptError::InvalidRelativePath(_) => JsonRpcError::with_code_tag(
+            error_codes::TRANSCRIPT_ACCESS_DENIED,
+            "E_TRANSCRIPT_ACCESS_DENIED",
+            err.to_string(),
+        ),
+        TranscriptError::ForbiddenCredentialPath(_)
+        | TranscriptError::PathEscapesWorkspace
+        | TranscriptError::DisallowedExtension
+        | TranscriptError::UnsupportedWorkspaceKind(_) => JsonRpcError::with_code_tag(
+            error_codes::TRANSCRIPT_ACCESS_DENIED,
+            "E_TRANSCRIPT_ACCESS_DENIED",
+            err.to_string(),
+        ),
+        TranscriptError::WorkspaceRootUnavailable(_, _) | TranscriptError::Io(_) => {
+            JsonRpcError::new(error_codes::INTERNAL_ERROR, err.to_string())
+        }
     }
 }

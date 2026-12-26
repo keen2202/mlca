@@ -1,0 +1,18 @@
+[package]
+name = "mlca-notify-status-only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mlca-protocol.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true

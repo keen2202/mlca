@@ -4,13 +4,15 @@ use hyper::body::Incoming;
 use hyper::Request;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
+use mlca_adapter_readonly_transcript::ReadonlyTranscriptAdapter;
 use mlca_authn_web::{
-    build_router, enumerate_tailscale_bind_addrs, AuthWebState, HotReloadCertResolver,
-    StaticAssetStore, TailscaleClient, WebAuthnService,
+    build_router, enumerate_tailscale_bind_addrs, load_default_root_store, AuthWebState,
+    HotReloadCertResolver, StaticAssetStore, TailscaleClient, WebAuthnService,
 };
 use mlca_authz::{Catalog, UnifiedAuthRegistry};
+use mlca_notify_status_only::{AbstractStatus, StatusNotifierHandle};
 use mlca_protocol::MlcaConfig;
-use mlca_pty::{PtyDriver, SessionManager, WslProbeRunner};
+use mlca_pty::{PtyDriver, SessionEvent, SessionManager, WslProbeRunner};
 #[cfg(any(test, feature = "test-support"))]
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -27,6 +29,20 @@ use crate::ws_session::MlcaWsHandler;
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// RAII runtime guard for the optional Stage 3 Gate-1 status-only notification module.
+/// Allocated ONLY when `extensions.status_only_notification = true` (`docs/05 §3.1`, `§4`).
+pub struct StatusNotifierRuntime {
+    handle: StatusNotifierHandle,
+    bridge_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for StatusNotifierRuntime {
+    fn drop(&mut self) {
+        self.bridge_task.abort();
+        self.handle.abort();
+    }
+}
+
 /// Assembled MLCA daemon runtime holding shared auth registry, PTY session manager, TLS resolver, and router.
 pub struct DaemonRuntime {
     pub config: Arc<MlcaConfig>,
@@ -36,6 +52,7 @@ pub struct DaemonRuntime {
     pub tailscale: Arc<dyn TailscaleClient>,
     pub cert_resolver: Arc<HotReloadCertResolver>,
     pub router: Router,
+    pub status_notifier: Option<Arc<StatusNotifierRuntime>>,
 }
 
 impl DaemonRuntime {
@@ -53,6 +70,7 @@ impl DaemonRuntime {
             config.network.tls_key_path.clone(),
             config.network.tailnet_fqdn.clone(),
         )?;
+        let root_store = Arc::new(load_default_root_store()?);
         Self::build_with_resolver(
             config,
             data_dir,
@@ -62,6 +80,7 @@ impl DaemonRuntime {
             assets,
             cert_resolver,
             cert_info,
+            root_store,
         )
     }
 
@@ -80,7 +99,7 @@ impl DaemonRuntime {
             config.network.tls_cert_path.clone(),
             config.network.tls_key_path.clone(),
             config.network.tailnet_fqdn.clone(),
-            root_store,
+            Arc::clone(&root_store),
         )?;
         Self::build_with_resolver(
             config,
@@ -91,6 +110,7 @@ impl DaemonRuntime {
             assets,
             cert_resolver,
             cert_info,
+            root_store,
         )
     }
 
@@ -104,6 +124,7 @@ impl DaemonRuntime {
         assets: StaticAssetStore,
         cert_resolver: Arc<HotReloadCertResolver>,
         cert_info: mlca_authn_web::ValidatedCertInfo,
+        root_store: Arc<rustls::RootCertStore>,
     ) -> anyhow::Result<Self> {
         info!(
             fqdn = %cert_info.matched_fqdn,
@@ -126,6 +147,70 @@ impl DaemonRuntime {
             Arc::clone(&registry),
             config.privacy.memory_ring_buffer_bytes,
         );
+        // Stage 3 Gate-1 Optional Modules (`docs/05 §3–§4`):
+        // Cold zero-overhead when disabled (`false`): 0 allocations, 0 tasks, 0 watchers.
+        let transcript_adapter = if config.extensions.readonly_transcript_adapter {
+            Some(Arc::new(ReadonlyTranscriptAdapter::new(
+                config.transcript_adapter.max_read_bytes,
+            )))
+        } else {
+            None
+        };
+
+        let status_notifier = if config.extensions.status_only_notification {
+            let url = config
+                .notification
+                .webhook_url
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("missing notification.webhook_url"))?;
+            let handle = StatusNotifierHandle::spawn(url, root_store)?;
+            let mut events_rx = session_manager.subscribe_events();
+            let sm_for_notify = Arc::clone(&session_manager);
+            // Spawn closed-type event bridge: reads ONLY `(session_id, ToolFamily, AbstractStatus)`.
+            let notify_runtime = Arc::<StatusNotifierRuntime>::new_cyclic(|weak_rt| {
+                let weak_rt = weak_rt.clone();
+                let bridge_task = tokio::spawn(async move {
+                    loop {
+                        match events_rx.recv().await {
+                            Ok(SessionEvent::Updated { session_id, .. }) => {
+                                let Some(rt) = weak_rt.upgrade() else {
+                                    break;
+                                };
+                                if let Some(sess) = sm_for_notify.get(session_id) {
+                                    let (fam, st, hint) = sess.abstract_state_snapshot();
+                                    let abs = AbstractStatus::from_session_enums(st, hint);
+                                    rt.handle.notify_transition(session_id, fam, abs);
+                                }
+                            }
+                            Ok(SessionEvent::Closed {
+                                session_id,
+                                tool_family,
+                                ..
+                            }) => {
+                                let Some(rt) = weak_rt.upgrade() else {
+                                    break;
+                                };
+                                rt.handle.notify_transition(
+                                    session_id,
+                                    tool_family,
+                                    AbstractStatus::Exited,
+                                );
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                });
+                StatusNotifierRuntime {
+                    handle,
+                    bridge_task,
+                }
+            });
+            Some(notify_runtime)
+        } else {
+            None
+        };
+
         let webauthn = Arc::new(WebAuthnService::new(
             config.network.tailnet_fqdn.clone(),
             config.network.expected_origin(),
@@ -135,6 +220,7 @@ impl DaemonRuntime {
             auth_registry: Arc::clone(&registry),
             tailscale: Arc::clone(&tailscale),
             session_manager: Arc::clone(&session_manager),
+            transcript_adapter,
         });
 
         let auth_web_state = Arc::new(AuthWebState {
@@ -155,6 +241,7 @@ impl DaemonRuntime {
             tailscale,
             cert_resolver,
             router,
+            status_notifier,
         })
     }
 

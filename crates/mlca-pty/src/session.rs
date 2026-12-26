@@ -1,7 +1,7 @@
 use mlca_authz::{ConnectionId, SessionIdHash, UnifiedAuthRegistry};
 use mlca_protocol::{
     AttentionHint, InputAckStatus, InputMode, JsonRpcNotification, SessionAttachMode,
-    SessionState, SessionSummary, WireFrame, WorkspacePerm, WriteLeaseChangedParams,
+    SessionState, SessionSummary, ToolFamily, WireFrame, WorkspacePerm, WriteLeaseChangedParams,
     WriteLeaseInfo, WriterStateWire, ATTACH_MAX_DELTA_BYTES,
 };
 use std::collections::{HashMap, VecDeque};
@@ -37,6 +37,7 @@ pub enum SessionEvent {
     Closed {
         session_id: u32,
         workspace_id: String,
+        tool_family: ToolFamily,
     },
 }
 
@@ -221,6 +222,7 @@ pub struct ManagedSession {
     pub session_id: u32,
     pub workspace_id: String,
     pub tool_id: String,
+    pub tool_family: ToolFamily,
     pub title: String,
     pub created_at_unix_ms: u64,
     control: Arc<dyn PtyMasterControl>,
@@ -241,6 +243,7 @@ impl ManagedSession {
         session_id: u32,
         workspace_id: String,
         tool_id: String,
+        tool_family: ToolFamily,
         title: String,
         cols: u16,
         rows: u16,
@@ -269,6 +272,7 @@ impl ManagedSession {
             session_id,
             workspace_id,
             tool_id,
+            tool_family,
             title,
             created_at_unix_ms: now_ms,
             control: spawned.control,
@@ -1220,6 +1224,13 @@ impl ManagedSession {
         }
     }
 
+    /// Minimal closed-enum snapshot `(ToolFamily, SessionState, AttentionHint)` for the Stage 3
+    /// status-only notifier (`docs/05 §4.1`), exposing zero workspace paths or terminal bytes.
+    pub fn abstract_state_snapshot(&self) -> (ToolFamily, SessionState, AttentionHint) {
+        let inner = self.inner.lock().expect("session inner poisoned");
+        (self.tool_family, inner.state, inner.attention_hint)
+    }
+
     fn check_sink_authorization_locked(
         &self,
         wg: &mut WriteGateState,
@@ -1622,6 +1633,7 @@ impl SessionManager {
             session_id,
             workspace_id_owned.clone(),
             resolved.tool.id,
+            resolved.tool.family,
             resolved.tool.display_name,
             cols,
             rows,
@@ -1707,10 +1719,12 @@ impl SessionManager {
             .remove(&session_id)
             .ok_or(SessionError::NotFound(session_id))?;
         let workspace_id = sess.workspace_id.clone();
+        let tool_family = sess.tool_family;
         sess.close();
         let _ = self.events_tx.send(SessionEvent::Closed {
             session_id,
             workspace_id,
+            tool_family,
         });
         Ok(())
     }

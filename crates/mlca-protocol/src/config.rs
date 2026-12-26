@@ -10,6 +10,9 @@ pub const DEFAULT_MEMORY_RING_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 pub const MIN_MEMORY_RING_BUFFER_BYTES: usize = 64 * 1024;
 pub const MAX_MEMORY_RING_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_BROWSER_IDLE_CLEAR_SECS: u64 = 120;
+pub const DEFAULT_TRANSCRIPT_MAX_READ_BYTES: usize = 256 * 1024;
+pub const MIN_TRANSCRIPT_MAX_READ_BYTES: usize = 1024;
+pub const MAX_TRANSCRIPT_MAX_READ_BYTES: usize = 2 * 1024 * 1024;
 
 /// Workspace-scoped permission roles (`docs/02 §4.1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -78,6 +81,18 @@ pub enum ToolFamily {
     Custom,
 }
 
+impl ToolFamily {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::ClaudeCode => "claude-code",
+            Self::Antigravity => "antigravity",
+            Self::Dsh => "dsh",
+            Self::Custom => "custom",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WorkspaceKind {
@@ -101,6 +116,10 @@ pub struct MlcaConfig {
     pub tools: Vec<ToolConfig>,
     #[serde(default)]
     pub extensions: ExtensionsConfig,
+    #[serde(default)]
+    pub notification: NotificationConfig,
+    #[serde(default)]
+    pub transcript_adapter: TranscriptAdapterConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,6 +252,33 @@ pub struct ExtensionsConfig {
     pub dsh_official_web_forward: bool,
     #[serde(default)]
     pub single_window_preview: bool,
+}
+
+/// Optional configuration for Stage 3 Gate-1 `status_only_notification` (`docs/05 §4`).
+/// Cold zero-overhead when `extensions.status_only_notification = false`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotificationConfig {
+    /// Strict `https://` endpoint URL (Webhook / Ntfy) required when `status_only_notification = true`.
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+}
+
+/// Optional configuration for Stage 3 Gate-1 `readonly_transcript_adapter` (`docs/05 §3.2`).
+/// Cold zero-overhead when `extensions.readonly_transcript_adapter = false`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranscriptAdapterConfig {
+    #[serde(default = "default_transcript_max_read_bytes")]
+    pub max_read_bytes: usize,
+}
+
+impl Default for TranscriptAdapterConfig {
+    fn default() -> Self {
+        Self {
+            max_read_bytes: DEFAULT_TRANSCRIPT_MAX_READ_BYTES,
+        }
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -468,16 +514,24 @@ impl MlcaConfig {
             }
         }
 
-        // 6. Stage 1 Extensions Hard Gate (`docs/05 §3.1`, `docs/06 §1`)
-        if self.extensions.readonly_transcript_adapter {
-            return Err(ConfigError::Stage1ExtensionDisallowed(
-                "readonly_transcript_adapter",
-            ));
+        // 6. Stage 3 Extensions Release Gates (`docs/05 §2–§4`, `docs/06 §1`):
+        // - Gate 1 (`readonly_transcript_adapter`, `status_only_notification`): default false (0 overhead);
+        //   when explicitly enabled, validate strict per-module safety parameters.
+        // - Gate 2 (`dsh_official_web_forward`, `single_window_preview`): remain hard-blocked until
+        //   independent Gate-2 acceptance.
+        if self.extensions.readonly_transcript_adapter
+            && (self.transcript_adapter.max_read_bytes < MIN_TRANSCRIPT_MAX_READ_BYTES
+                || self.transcript_adapter.max_read_bytes > MAX_TRANSCRIPT_MAX_READ_BYTES)
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "transcript_adapter.max_read_bytes".into(),
+                reason: format!(
+                    "must be between {MIN_TRANSCRIPT_MAX_READ_BYTES} and {MAX_TRANSCRIPT_MAX_READ_BYTES}"
+                ),
+            });
         }
         if self.extensions.status_only_notification {
-            return Err(ConfigError::Stage1ExtensionDisallowed(
-                "status_only_notification",
-            ));
+            validate_https_webhook_url(self.notification.webhook_url.as_deref())?;
         }
         if self.extensions.dsh_official_web_forward {
             return Err(ConfigError::Stage1ExtensionDisallowed(
@@ -637,6 +691,42 @@ fn default_ring_buffer_bytes() -> usize {
 fn default_browser_idle_clear_secs() -> u64 {
     DEFAULT_BROWSER_IDLE_CLEAR_SECS
 }
+fn default_transcript_max_read_bytes() -> usize {
+    DEFAULT_TRANSCRIPT_MAX_READ_BYTES
+}
+
+fn validate_https_webhook_url(raw: Option<&str>) -> Result<(), ConfigError> {
+    let Some(url) = raw else {
+        return Err(ConfigError::InvalidValue {
+            field: "notification.webhook_url".into(),
+            reason: "required when extensions.status_only_notification = true".into(),
+        });
+    };
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed != url
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(ConfigError::InvalidValue {
+            field: "notification.webhook_url".into(),
+            reason: "must be a valid URL without whitespace or control characters".into(),
+        });
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err(ConfigError::InvalidValue {
+            field: "notification.webhook_url".into(),
+            reason: "must use strict 'https://' scheme".into(),
+        });
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(ConfigError::InvalidValue {
+            field: "notification.webhook_url".into(),
+            reason: "must contain a valid HTTPS host without embedded credentials".into(),
+        });
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
@@ -756,16 +846,49 @@ single_window_preview       = false
             Err(ConfigError::PrivilegedExecutionForbidden)
         );
 
-        let ext_true = DOCS_06_STANDARD_CONFIG.replace(
+        // Gate-2 extensions remain strictly blocked.
+        let gate2_true = DOCS_06_STANDARD_CONFIG.replace(
+            "dsh_official_web_forward    = false",
+            "dsh_official_web_forward    = true",
+        );
+        assert_eq!(
+            MlcaConfig::parse_and_validate(&gate2_true),
+            Err(ConfigError::Stage1ExtensionDisallowed(
+                "dsh_official_web_forward"
+            ))
+        );
+
+        // Gate-1 `status_only_notification = true` requires a strict `https://` webhook_url.
+        let notify_missing_url = DOCS_06_STANDARD_CONFIG.replace(
+            "status_only_notification    = false",
+            "status_only_notification    = true",
+        );
+        assert!(matches!(
+            MlcaConfig::parse_and_validate(&notify_missing_url),
+            Err(ConfigError::InvalidValue { field, .. }) if field == "notification.webhook_url"
+        ));
+
+        let notify_http_insecure = format!(
+            "{notify_missing_url}\n[notification]\nwebhook_url = \"http://notify.example.com/hook\"\n"
+        );
+        assert!(matches!(
+            MlcaConfig::parse_and_validate(&notify_http_insecure),
+            Err(ConfigError::InvalidValue { field, .. }) if field == "notification.webhook_url"
+        ));
+
+        let notify_valid_https = format!(
+            "{notify_missing_url}\n[notification]\nwebhook_url = \"https://notify.example.com:8443/hook\"\n"
+        );
+        let parsed = MlcaConfig::parse_and_validate(&notify_valid_https).unwrap();
+        assert!(parsed.extensions.status_only_notification);
+
+        // Gate-1 `readonly_transcript_adapter = true` validates cleanly with bounded read size.
+        let transcript_ok = DOCS_06_STANDARD_CONFIG.replace(
             "readonly_transcript_adapter = false",
             "readonly_transcript_adapter = true",
         );
-        assert_eq!(
-            MlcaConfig::parse_and_validate(&ext_true),
-            Err(ConfigError::Stage1ExtensionDisallowed(
-                "readonly_transcript_adapter"
-            ))
-        );
+        let parsed_tr = MlcaConfig::parse_and_validate(&transcript_ok).unwrap();
+        assert!(parsed_tr.extensions.readonly_transcript_adapter);
     }
 
     #[test]

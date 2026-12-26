@@ -52,8 +52,8 @@ flowchart TB
 ### 3.2 首个内置插件：纯只读会话日志适配器（Read-Only Transcript Adapter）
 
 1. **彻底去掉回写 PTY 权限**：
-   - 该适配器在代码结构上**不持有任何会话输入写入句柄**，不能代用户向 PTY 提交文本或确认动作。
-   - 仅允许通过单向下行帧（`0x20 PLUGIN_READONLY`）向拥有对应工作区 `view` 权限的已认证连接推送只读格式化内容；用户如需输入任何指令，必须切回核心单写者终端视图手动输入。
+   - 该适配器作为独立 Crate（`modules-staged/adapter-readonly-transcript`，`#![forbid(unsafe_code)]`）在编译期与 `mlca-pty` 及网络库彻底解耦，代码结构上**不持有任何会话输入写入句柄**，不能代用户向 PTY 提交文本或确认动作。
+   - 仅允许通过 `transcript.list` / `transcript.read` 及单向下行帧（`0x20 PLUGIN_READONLY`）向拥有对应工作区 `view` 权限的已认证连接推送只读切片；客户端若反向发送 `0x20` 帧将被服务端以 `Close(4408)` 断开；用户如需输入任何指令，必须切回核心单写者终端视图手动输入。
 2. **严格受限的只读文件范围与零出站网络**：
    - 仅在目标工具具体版本的本地日志格式经实测核实后，只读读取已预登记工作区关联的会话记录；
    - 硬编码拒绝打开任何疑似凭证路径（`*credential*`、`*auth*.json`、`.env*`、`~/.ssh/*`），打开前调用 `canonicalize()` 防止符号链接越界；模块内不包含任何网络客户端代码。
@@ -64,7 +64,7 @@ flowchart TB
 
 状态推送模块默认关闭；用户按需启用后，严格执行**“只传抽象状态，零路径、零正文外发”**：
 
-1. **内部输入最小化**：通知模块仅接收 `(session_id: u32, tool_family: &'static str, new_status: AbstractStatus)`，在类型签名层即无法访问工作区路径与终端屏幕缓冲。
+1. **内部输入最小化**：通知模块独立封装于 `modules-staged/notify-status-only`（`#![forbid(unsafe_code)]`，无 `mlca-pty`/`mlca-authz` 依赖），仅接收闭合枚举与整型 `(session_id: u32, tool_family: ToolFamily, new_status: AbstractStatus)`，在 Crate 依赖与类型签名层即无法访问工作区路径与终端屏幕缓冲，且强制要求 `https://` 推送端点。
 2. **四项严禁外发红线**：发往任何推送网关（WebPush / Ntfy / Webhook）的报文中**严禁包含**：
    - ❌ **工作区文件系统路径或项目目录名称**；
    - ❌ **任何终端输出正文或模型回复内容**；

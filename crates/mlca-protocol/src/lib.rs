@@ -8,13 +8,15 @@ pub mod frame;
 pub mod rpc;
 
 pub use config::{
-    ConfigError, ExtensionsConfig, HygieneConfig, MlcaConfig, NetworkConfig, PrivacyConfig,
-    SecurityConfig, ToolConfig, ToolFamily, WorkspaceConfig, WorkspaceKind, WorkspacePerm,
+    ConfigError, ExtensionsConfig, HygieneConfig, MlcaConfig, NetworkConfig, NotificationConfig,
+    PrivacyConfig, SecurityConfig, ToolConfig, ToolFamily, TranscriptAdapterConfig,
+    WorkspaceConfig, WorkspaceKind, WorkspacePerm, DEFAULT_TRANSCRIPT_MAX_READ_BYTES,
 };
 pub use frame::{
-    FrameError, FrameType, InputAckStatus, InputMode, SnapshotFlags, WireFrame,
-    FLOW_ACK_FRAME_LEN, HEARTBEAT_FRAME_LEN, INPUT_ACK_FRAME_LEN, MAX_CONTROL_RPC_PAYLOAD_BYTES,
-    MAX_DISPLAY_PAYLOAD_BYTES, MAX_STDIN_PAYLOAD_BYTES, PTY_STDIN_HEADER_LEN,
+    FrameError, FrameType, InputAckStatus, InputMode, PluginReadonlyFlags, SnapshotFlags,
+    WireFrame, FLOW_ACK_FRAME_LEN, HEARTBEAT_FRAME_LEN, INPUT_ACK_FRAME_LEN,
+    MAX_CONTROL_RPC_PAYLOAD_BYTES, MAX_DISPLAY_PAYLOAD_BYTES, MAX_PLUGIN_READONLY_PAYLOAD_BYTES,
+    MAX_STDIN_PAYLOAD_BYTES, PLUGIN_READONLY_HEADER_LEN, PTY_STDIN_HEADER_LEN,
     PTY_STDOUT_HEADER_LEN, SCREEN_SNAPSHOT_HEADER_LEN,
 };
 pub use rpc::{
@@ -25,7 +27,8 @@ pub use rpc::{
     SessionCloseParams, SessionClosedParams, SessionCreateParams, SessionCreateResult,
     SessionDetachParams, SessionDetachedParams, SessionListResult, SessionReleaseWriteParams,
     SessionResizeParams, SessionResizeResult, SessionState, SessionSummary, SessionUpdatedParams,
-    WriteLeaseChangedParams, WriteLeaseInfo, WriterStateWire,
+    TranscriptEntry, TranscriptListParams, TranscriptListResult, TranscriptReadParams,
+    TranscriptReadResult, WriteLeaseChangedParams, WriteLeaseInfo, WriterStateWire,
 };
 
 /// WebSocket subprotocol identifier negotiated via `Sec-WebSocket-Protocol`.

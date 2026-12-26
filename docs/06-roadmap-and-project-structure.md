@@ -1,6 +1,6 @@
 # 06 - 渐进式路线图、推荐目录结构与预登记配置规范
 
-本文档按照**“先跑通最小高可信闭环（一个宿主 × 一个 CLI），再逐项实测扩平台与工具覆盖，最后对高阶模块分设独立验收门槛”**的工程节奏，定义 MLCA 的研发路线图（当前阶段一与阶段二核心 Crates、PWA 客户端及自动化验收测试已编码就绪，正处于真机 Tailnet 实测签收阶段；阶段三扩展模块默认锁定关闭）、工程目录结构以及宿主机预登记配置文件标准。
+本文档按照**“先跑通最小高可信闭环（一个宿主 × 一个 CLI），再逐项实测扩平台与工具覆盖，最后对高阶模块分设独立验收门槛”**的工程节奏，定义 MLCA 的研发路线图（当前阶段一与阶段二核心 Crates、PWA 客户端、阶段三准入门槛一的两个默认关闭内置模块及三套自动化验收套件已编码就绪，正处于真机 Tailnet 实测签收阶段；阶段三准入门槛二/三模块继续硬门禁锁定关闭）、工程目录结构以及宿主机预登记配置文件标准。
 
 ---
 
@@ -85,12 +85,12 @@ mlca/
 ├── web/                              # === 阶段一 共用 Tailnet 轻量网页端 ===
 │   └── pwa-client/                   # TypeScript + xterm.js 前端 (配对/登录/续期、快照渲染完成确认栅栏、‘未知’输入告警条、手动辅助按键栏)
 │
-└── modules-staged/                   # === 阶段三 按独立准入门槛逐项引入的可选模块 (首版不创建) ===
-    ├── adapter-readonly-transcript/  # 内置默认关闭、无 PTY 写权限的只读会话日志查看模块
-    ├── notify-status-only/           # 默认关闭、仅外发抽象状态的通知模块
-    ├── bridge-dsh-web/               # 独立 Web Origin、保留上游鉴权的 DSH 官方 Web 受控接入模块
-    ├── stream-single-window/         # 本机当面授权只读画面预览 + 独立授权剪贴板/点击模块
-    └── native-app/                   # 独立鉴权设计的跨端原生客户端工程
+└── modules-staged/                   # === 阶段三 按独立准入门槛逐项引入的可选模块 ===
+    ├── adapter-readonly-transcript/  # [Gate 1 已实现 · 默认关闭] 无 mlca-pty/网络依赖、0x20 单向只读会话日志适配器
+    ├── notify-status-only/           # [Gate 1 已实现 · 默认关闭] 物理隔离路径与正文、强制 HTTPS 的纯状态通知模块
+    ├── bridge-dsh-web/               # [Gate 2 待准入] 独立 Web Origin、保留上游鉴权的 DSH 官方 Web 受控接入模块
+    ├── stream-single-window/         # [Gate 2 待准入] 本机当面授权只读画面预览 + 独立授权剪贴板/点击模块
+    └── native-app/                   # [独立路线] 独立鉴权设计的跨端原生客户端工程
 ```
 
 ---
@@ -147,9 +147,18 @@ args = []
 allowed_workspaces = ["mlca-main"]
 
 [extensions]
-# 所有进阶模块出厂一律默认关闭，并在阶段三各自独立实测验收后才允许启用
+# 所有进阶模块出厂一律默认关闭 (enabled = false 时 0 线程 / 0 内存 / 0 监听开销)
+# Gate 1 模块已支持按需独立开启；Gate 2 模块在完成独立专项验收前继续硬门禁锁定拒绝启用
 readonly_transcript_adapter = false
 status_only_notification    = false
 dsh_official_web_forward    = false
 single_window_preview       = false
+
+# 可选：当 extensions.status_only_notification = true 时必填严格 https:// 推送端点 (仅外发抽象状态，零路径/零正文)
+# [notification]
+# webhook_url = "https://ntfy.example.com/mlca-alerts"
+
+# 可选：当 extensions.readonly_transcript_adapter = true 时限制单次只读切片大小 (默认 262144 = 256 KiB)
+# [transcript_adapter]
+# max_read_bytes = 262144
 ```

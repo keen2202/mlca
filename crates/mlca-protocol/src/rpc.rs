@@ -21,6 +21,9 @@ pub mod error_codes {
     pub const DEVICE_REVOKED: i32 = -32007;
     pub const WSL_USER_INVALID_OR_ROOT: i32 = -32010;
     pub const SESSION_DEAD: i32 = -32011;
+    pub const EXTENSION_DISABLED: i32 = -32012;
+    pub const TRANSCRIPT_ACCESS_DENIED: i32 = -32013;
+    pub const TRANSCRIPT_NOT_FOUND: i32 = -32014;
 }
 
 /// JSON-RPC 2.0 request/response identifier.
@@ -381,6 +384,54 @@ pub struct SessionClosedParams {
 #[serde(rename_all = "camelCase")]
 pub struct AuthSessionUpdatedParams {
     pub session_expires_at_ms: u64,
+}
+
+// ============================================================================
+// Stage 3 Gate-1 Built-In Read-Only Transcript Adapter RPC (`docs/05 §3.2`)
+// Zero PTY write-back capability: strictly `view`-permission read-only queries.
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TranscriptListParams {
+    pub workspace_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptEntry {
+    pub relative_path: String,
+    pub size_bytes: u64,
+    pub modified_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptListResult {
+    pub workspace_id: String,
+    pub entries: Vec<TranscriptEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TranscriptReadParams {
+    pub workspace_id: String,
+    pub relative_path: String,
+    #[serde(default)]
+    pub byte_offset: u64,
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptReadResult {
+    pub stream_id: u32,
+    pub relative_path: String,
+    pub byte_offset: u64,
+    pub byte_len: usize,
+    pub total_size_bytes: u64,
+    pub eof: bool,
 }
 
 #[cfg(test)]
