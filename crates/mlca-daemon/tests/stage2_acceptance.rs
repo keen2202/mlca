@@ -123,6 +123,7 @@ struct TestServer {
     addr: SocketAddr,
     ca_der: Vec<u8>,
     data_dir: PathBuf,
+    mock_ts: Arc<MockTailscaleClient>,
     registry: Arc<UnifiedAuthRegistry>,
     session_manager: Arc<SessionManager>,
     server_task: tokio::task::JoinHandle<()>,
@@ -159,7 +160,7 @@ async fn start_stage2_server(cfg_toml_fn: impl FnOnce(&Path, &Path) -> String) -
         data_dir.clone(),
         default_platform_driver(),
         Arc::new(SystemWslProbeRunner),
-        mock_ts,
+        Arc::clone(&mock_ts) as Arc<dyn mlca_authn_web::TailscaleClient>,
         load_embedded_assets(),
         build_test_root_store(&certs.ca_der),
     )
@@ -188,6 +189,7 @@ async fn start_stage2_server(cfg_toml_fn: impl FnOnce(&Path, &Path) -> String) -
         addr,
         ca_der: certs.ca_der,
         data_dir,
+        mock_ts,
         registry,
         session_manager,
         server_task,
@@ -1812,4 +1814,357 @@ allowed_workspaces = ["wsl-dev"]
     .await;
     assert!(rep_good.is_ok(), "doctor should pass: {:?}", rep_good.checks);
     assert_eq!(rep_good.warn_count(), 0);
+}
+
+// ============================================================================
+// STAGE 2 TEST 7: Dynamic Exit Node Re-Check on `session.create`, `TerminalScreen`
+//                 Zero-Trace Reset on `session.close`, and Multi-WSL2 / `$PATH` Doctor Probes
+// ============================================================================
+
+struct MultiDistroPathWslProbe {
+    debian_has_bare_tool: bool,
+}
+
+impl WslProbeRunner for MultiDistroPathWslProbe {
+    fn supports_path_checks(&self) -> bool {
+        true
+    }
+
+    fn run_wsl_exec(
+        &self,
+        distro: &str,
+        wsl_user: &str,
+        exec_args: &[&str],
+    ) -> Result<WslCommandOutput, WslProbeError> {
+        match exec_args {
+            ["/usr/bin/id", "-u"] => Ok(WslCommandOutput {
+                exit_code: 0,
+                stdout: "1000\n".into(),
+                stderr: String::new(),
+            }),
+            ["/usr/bin/id", "-un"] => Ok(WslCommandOutput {
+                exit_code: 0,
+                stdout: format!("{wsl_user}\n"),
+                stderr: String::new(),
+            }),
+            ["/usr/bin/test", "-d", _] => Ok(WslCommandOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+            ["/usr/bin/test", "-x", "/usr/bin/python3"] => {
+                let ok = match distro {
+                    "Ubuntu-24.04" => true,
+                    "Debian-12" => self.debian_has_bare_tool,
+                    _ => false,
+                };
+                Ok(WslCommandOutput {
+                    exit_code: if ok { 0 } else { 1 },
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+            [
+                "/bin/sh",
+                "-lc",
+                "command -v -- \"$1\" >/dev/null 2>&1",
+                "mlca-probe",
+                "codex",
+            ] => {
+                let ok = match distro {
+                    "Ubuntu-24.04" => true,
+                    "Debian-12" => self.debian_has_bare_tool,
+                    _ => false,
+                };
+                Ok(WslCommandOutput {
+                    exit_code: if ok { 0 } else { 1 },
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+            _ => Err(WslProbeError::ExecFailed(format!(
+                "unexpected wsl probe args in {distro}: {exec_args:?}"
+            ))),
+        }
+    }
+}
+
+#[tokio::test]
+async fn stage2_dynamic_exit_node_on_create_screen_zero_reset_and_multi_wsl_path_doctor() {
+    let script_dir = TempDir::new().unwrap();
+    let secret_script = script_dir.path().join("secret_emitter.py");
+    std::fs::write(
+        &secret_script,
+        concat!(
+            "import sys, time\n",
+            "for i in range(12):\n",
+            "    sys.stdout.write(f'SECRET_SCROLL_LINE_{i}\\r\\n')\n",
+            "sys.stdout.write('TOP_SECRET_SCREEN_TOKEN_7788> ')\n",
+            "sys.stdout.flush()\n",
+            "time.sleep(30)\n",
+        ),
+    )
+    .unwrap();
+
+    let script_str = secret_script.display().to_string();
+    let cwd_str = script_dir.path().display().to_string();
+    let srv = start_stage2_server(|cert, key| {
+        format!(
+            r#"
+[network]
+listen_port = {TEST_PORT}
+tailnet_fqdn = "{TEST_FQDN}"
+tls_cert_path = "{}"
+tls_key_path = "{}"
+
+[[workspaces]]
+id = "ws-sec"
+display_name = "Secret Hygiene Workspace"
+kind = "local"
+cwd = "{cwd_str}"
+
+[[tools]]
+id = "secret-cli"
+display_name = "Secret Emitter"
+family = "custom"
+program = "/usr/bin/python3"
+args = ["-u", "{script_str}"]
+allowed_workspaces = ["ws-sec"]
+"#,
+            cert.display(),
+            key.display()
+        )
+    })
+    .await;
+
+    let (_dev_id, mut ws) = pair_and_connect(
+        &srv,
+        "Lead Laptop",
+        vec!["ws-sec".into()],
+        vec![
+            WorkspacePerm::View,
+            WorkspacePerm::Write,
+            WorkspacePerm::Manage,
+        ],
+        SoftwareKeyAlgorithm::Es256,
+    )
+    .await;
+
+    let mut extra = Vec::new();
+    // 1. Initial `catalog.list` sees NO active Exit Node.
+    let cat0 = send_rpc(&mut ws, 1, "catalog.list", serde_json::json!({}), &mut extra).await;
+    assert!(cat0.result.as_ref().unwrap()["exitNodeWarning"].is_null());
+
+    // 2. Host enables a global Tailscale Exit Node AFTER initial `catalog.list`.
+    srv.mock_ts
+        .set_exit_node_active(true, Some("exit-node-tokyo".into()));
+
+    // `session.create` MUST dynamically re-check Exit Node (`docs/02 §6.4`), include `exitNodeWarning`
+    // in `SessionCreateResult`, AND push `catalog.updated` so live UIs surface the warning banner.
+    extra.clear();
+    let created = send_rpc(
+        &mut ws,
+        2,
+        "session.create",
+        serde_json::json!({
+            "workspaceId": "ws-sec",
+            "toolId": "secret-cli",
+            "cols": 80,
+            "rows": 8
+        }),
+        &mut extra,
+    )
+    .await;
+    let create_res = created.result.expect("session.create ok");
+    assert_eq!(create_res["exitNodeWarning"]["active"], true);
+    let sid = create_res["session"]["sessionId"].as_u64().unwrap() as u32;
+
+    let pushed_catalog_warn = extra.iter().any(|f| {
+        if let WireFrame::ControlRpc { json } = f {
+            if let Ok(notif) = serde_json::from_str::<JsonRpcNotification>(json) {
+                return notif.method == "catalog.updated"
+                    && notif.params["exitNodeWarning"]["active"] == serde_json::json!(true);
+            }
+        }
+        false
+    });
+    assert!(
+        pushed_catalog_warn,
+        "expected live catalog.updated push carrying exitNodeWarning on session.create"
+    );
+
+    // 3. Retain an `Arc<ManagedSession>`, attach to confirm secret token reached `vt100` & RingBuffer,
+    //    then call `session.close` and verify BOTH RingBuffer AND `TerminalScreen` are wiped clean!
+    let retained_sess = srv.session_manager.get(sid).expect("session registered");
+    let _ = send_rpc(
+        &mut ws,
+        3,
+        "session.attach",
+        serde_json::json!({ "sessionId": sid }),
+        &mut extra,
+    )
+    .await;
+
+    let mut saw_secret = false;
+    for f in extra.drain(..) {
+        match f {
+            WireFrame::PtyStdout { payload, .. } | WireFrame::ScreenSnapshot { payload, .. } => {
+                if String::from_utf8_lossy(&payload).contains("TOP_SECRET_SCREEN_TOKEN_7788") {
+                    saw_secret = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !saw_secret {
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(Ok(TungMessage::Binary(bin))) = ws.next().await {
+                if let Ok(
+                    WireFrame::PtyStdout { payload, .. }
+                    | WireFrame::ScreenSnapshot { payload, .. },
+                ) = WireFrame::decode(&bin)
+                {
+                    if String::from_utf8_lossy(&payload).contains("TOP_SECRET_SCREEN_TOKEN_7788") {
+                        saw_secret = true;
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+    }
+    assert!(saw_secret, "expected secret token output before close");
+
+    let closed = send_rpc(
+        &mut ws,
+        4,
+        "session.close",
+        serde_json::json!({ "sessionId": sid }),
+        &mut extra,
+    )
+    .await;
+    assert_eq!(closed.result.unwrap()["ok"], true);
+    assert!(srv.session_manager.get(sid).is_none());
+
+    let (probe_tx, mut probe_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _ = retained_sess.attach(999, false, None, None, Some(80), Some(8), probe_tx);
+    while let Ok(frame) = probe_rx.try_recv() {
+        if let WireFrame::PtyStdout { payload, .. } | WireFrame::ScreenSnapshot { payload, .. } =
+            frame
+        {
+            let text = String::from_utf8_lossy(&payload);
+            assert!(
+                !text.contains("TOP_SECRET_SCREEN_TOKEN_7788")
+                    && !text.contains("SECRET_SCROLL_LINE_"),
+                "closed session leaked residual vt100/ringbuffer content: {text:?}"
+            );
+        }
+    }
+
+    // 4. Verify `mlca doctor` checks ALL bound WSL2 distros (even when mixed with a local workspace)
+    //    and resolves bare `$PATH` tool binaries safely via positional `command -v -- "$1"`.
+    let doc_dir = TempDir::new().unwrap();
+    let doc_certs = generate_test_ca_and_leaf(doc_dir.path(), TEST_FQDN);
+    let doc_roots = build_test_root_store(&doc_certs.ca_der);
+    let doc_toml = format!(
+        r#"
+[network]
+listen_port = {TEST_PORT}
+tailnet_fqdn = "{TEST_FQDN}"
+tls_cert_path = "{}"
+tls_key_path = "{}"
+
+[[workspaces]]
+id = "local-ws"
+display_name = "Local Workspace"
+kind = "local"
+cwd = "{}"
+
+[[workspaces]]
+id = "wsl-ubuntu"
+display_name = "WSL Ubuntu"
+kind = "wsl2"
+distro = "Ubuntu-24.04"
+wsl_user = "dev"
+cwd = "/home/dev/app"
+
+[[workspaces]]
+id = "wsl-debian"
+display_name = "WSL Debian"
+kind = "wsl2"
+distro = "Debian-12"
+wsl_user = "alice"
+cwd = "/home/alice/app"
+
+[[tools]]
+id = "mixed-py"
+display_name = "Python Everywhere"
+family = "custom"
+program = "codex"
+allowed_workspaces = ["wsl-ubuntu", "wsl-debian"]
+
+[[tools]]
+id = "hybrid-tool"
+display_name = "Local + Multi-WSL"
+family = "codex"
+program = "/usr/bin/python3"
+allowed_workspaces = ["local-ws", "wsl-ubuntu", "wsl-debian"]
+"#,
+        doc_certs.cert_path.display(),
+        doc_certs.key_path.display(),
+        doc_dir.path().display()
+    );
+    let doc_cfg = MlcaConfig::parse_and_validate(&doc_toml).unwrap();
+
+    let ts = MockTailscaleClient::new("u1", "dev@example.com");
+    let ts_addrs = Ok(vec![SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(100, 100, 1, 10)),
+        TEST_PORT,
+    )]);
+
+    // Debian-12 lacks `codex` and `/usr/bin/python3` -> MUST fail BOTH `tool.mixed-py` (multi-WSL bare PATH)
+    // AND `tool.hybrid-tool` (even though `local-ws` and `Ubuntu-24.04` have `/usr/bin/python3`)!
+    let rep_missing_second = run_doctor(
+        &doc_cfg,
+        Some(Arc::clone(&doc_roots)),
+        &MultiDistroPathWslProbe {
+            debian_has_bare_tool: false,
+        },
+        &ts,
+        Some(ts_addrs.clone()),
+    )
+    .await;
+    assert!(!rep_missing_second.is_ok());
+    let mixed_chk = rep_missing_second
+        .checks
+        .iter()
+        .find(|c| c.name == "tool.mixed-py")
+        .unwrap();
+    assert_eq!(mixed_chk.status, CheckStatus::Fail);
+    assert!(mixed_chk.detail.contains("Debian-12"));
+
+    let hybrid_chk = rep_missing_second
+        .checks
+        .iter()
+        .find(|c| c.name == "tool.hybrid-tool")
+        .unwrap();
+    assert_eq!(hybrid_chk.status, CheckStatus::Fail);
+    assert!(hybrid_chk.detail.contains("Debian-12"));
+
+    // Both Ubuntu-24.04 and Debian-12 have `codex` in `$PATH` -> MUST pass!
+    let rep_both_ok = run_doctor(
+        &doc_cfg,
+        Some(doc_roots),
+        &MultiDistroPathWslProbe {
+            debian_has_bare_tool: true,
+        },
+        &ts,
+        Some(ts_addrs),
+    )
+    .await;
+    assert!(
+        rep_both_ok.is_ok(),
+        "expected multi-distro bare PATH doctor check to pass: {:?}",
+        rep_both_ok.checks
+    );
 }

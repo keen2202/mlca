@@ -165,6 +165,15 @@ impl TerminalScreen {
         true
     }
 
+    /// Clears and replaces the headless `vt100::Parser` viewport and scrollback buffer
+    /// when a session closes (`docs/02 §5`).
+    pub fn clear_and_reset(&mut self) {
+        self.parser.process(b"\x1bc\x1b[3J");
+        self.parser = vt100::Parser::new(self.rows, self.cols, 0);
+        self.scanner = ScreenGenScanner::default();
+        self.screen_gen = self.screen_gen.saturating_add(1);
+    }
+
     /// Exports a self-contained ANSI screen reset + visible scrollback tail (when not in alt screen)
     /// + full active viewport redraw payload (`0x03 SCREEN_SNAPSHOT`, `docs/03 §2.2`).
     pub fn export_snapshot(&mut self) -> (Vec<u8>, SnapshotFlags) {
@@ -414,5 +423,25 @@ mod tests {
         let mut quiet = TerminalScreen::new(80, 12);
         quiet.process(b"Compiling mlca-daemon v0.1.0\r\nFinished dev target in 1.2s\r\n");
         assert_eq!(quiet.detect_weak_attention_hint(), AttentionHint::None);
+    }
+
+    #[test]
+    fn clear_and_reset_wipes_viewport_and_scrollback() {
+        let mut s = TerminalScreen::new(40, 6);
+        for i in 1..=20 {
+            s.process(format!("SENSITIVE_SCROLL_{i:02}\r\n").as_bytes());
+        }
+        s.process(b"SENSITIVE_VIEWPORT_SECRET");
+        assert!(s.scrollback_len_for_test() > 0);
+        let prev_gen = s.screen_gen();
+
+        s.clear_and_reset();
+        assert!(s.screen_gen() > prev_gen);
+        assert_eq!(s.scrollback_len_for_test(), 0);
+        assert!(s.contents_for_test().trim().is_empty());
+
+        let (snap, _) = s.export_snapshot();
+        let snap_text = String::from_utf8_lossy(&snap);
+        assert!(!snap_text.contains("SENSITIVE_"));
     }
 }

@@ -148,6 +148,13 @@ Byte 9       : status (u8)
                  0x06 = AmbiguousPartial     (写入中途遭遇 I/O 中断或抢占，可能已部分写入：前端必须标为‘未知’且禁止补发！)
 ```
 
+#### (6) `0xFE PING` 与 `0xFF PONG`（9 字节定长应用层保活心跳帧）
+
+```text
+Byte 0       : 0xFE (PING) 或 0xFF (PONG)
+Byte 1..8    : timestamp_ms (u64 BE)  -- 发送端毫秒时间戳，对端收到 0xFE 后原样回显 0xFF
+```
+
 ---
 
 ## 3. 两端接力“先恢复画面、再开放输入”完整时序
@@ -222,17 +229,21 @@ export interface SessionSummary {
 
 | 方法名（Method） | 方向 | 所需工作区角色 | 参数（Params） | 返回值或行为（Result） |
 | :--- | :--- | :--- | :--- | :--- |
-| `catalog.list` | Client -> Server | 任意已认证设备 | `{}` | 返回该设备获权可见的 `workspaces`、`tools`、当前设备角色映射及会话票据到期时间戳 `sessionExpiresAtMs` |
+| `catalog.list` | Client -> Server | 任意已认证设备 | `{}` | 返回该设备获权可见的 `workspaces`、`tools`、当前设备角色映射、会话票据到期时间戳 `sessionExpiresAtMs` 及可选的 `exitNodeWarning` |
 | `session.list` | Client -> Server | 目标工作区 `view` | `{}` | 仅返回该设备拥有 `view` 权限的工作区下的托管会话列表 |
-| `session.create` | Client -> Server | 目标工作区 **`manage`** | `{ workspaceId, toolId, cols, rows }` | 查预登记表并完成非特权（含 WSL `UID != 0`）预检后拉起托管会话 |
+| `session.create` | Client -> Server | 目标工作区 **`manage`** | `{ workspaceId, toolId, cols, rows }` | 查预登记表、动态复检 Tailscale Exit Node 状态并完成非特权（含 WSL `UID != 0`）预检后拉起托管会话，返回 `{ session, exitNodeWarning? }` |
 | `session.attach` | Client -> Server | 目标工作区 `view` | `{ sessionId, lastSeenPtyOffset?, lastSeenScreenGen?, viewCols?, viewRows? }` | 默认以只读观察态订阅；若 `screenGen` 或尺寸有变则强制立即下发完整 `0x03 SCREEN_SNAPSHOT` |
 | `session.detach` | Client -> Server | 目标工作区 `view` | `{ sessionId }` | 退订输出流；若持有写锁则清空待写队列并释放写锁 |
-| `session.acquire_write` | Client -> Server | 目标工作区 **`write`** | `{ sessionId, cols, rows }` | 原子夺锁、清空原写者未落盘队列、同步尺寸并强制下发最新 `0x03` 快照，返回 `{ leaseEpoch, syncWireSeq }`（进入 `SyncPending` 栅栏） |
+| `session.acquire_write` | Client -> Server | 目标工作区 **`write`** | `{ sessionId, cols, rows }` | 原子夺锁、清空原写者未落盘队列、同步尺寸并强制下发最新 `0x03` 快照，返回 `{ leaseEpoch, writerState, syncWireSeq }`（进入 `SyncPending` 栅栏） |
 | `session.release_write` | Client -> Server | 目标工作区 `write` | `{ sessionId }` | 清空自身待写队列并退回只读观察模式 |
-| `session.resize` | Client -> Server | **`write` + 当前写者** | `{ sessionId, leaseEpoch, cols, rows, pixelW, pixelH }` | 仅当 `leaseEpoch` 匹配时更新尺寸、推进 `screen_gen` 并向观察者广播尺寸变更 |
-| `session.close` | Client -> Server | 目标工作区 **`manage`** | `{ sessionId }` | 终止托管进程组并清零释放内存 `RingBuffer` |
+| `session.resize` | Client -> Server | **`write` + 当前写者** | `{ sessionId, leaseEpoch, cols, rows, pixelW?, pixelH? }` | 仅当 `leaseEpoch` 匹配时更新尺寸、推进 `screen_gen`、重新进入 `SyncPending` 下发最新快照并同步观察者，返回 `{ cols, rows, screenGen, writerState, syncWireSeq? }` |
+| `session.close` | Client -> Server | 目标工作区 **`manage`** | `{ sessionId }` | 终止托管进程组并清零重置内存 `RingBuffer` 与 `vt100` 屏幕矩阵 |
 | `auth.expiring_soon` | Server -> Client | 服务端推送 | `{ expiresInSecs }` | 提醒前端在到期断连前引导用户调用 `POST /v1/auth/reassert` 续期 |
-| `session.updated` | Server -> Client | 目标工作区 `view` | `{ session: SessionSummary }` | 通知状态、尺寸、`screenGen` 或弱提示变化 |
+| `auth.session_updated` | Server -> Client | 服务端推送 | `{ sessionExpiresAtMs }` | 在活跃操作顺延 `idle_ttl` 或完成 `reassert` 后同步最新票据截止时间戳 |
+| `catalog.updated` | Server -> Client | 服务端推送 | `CatalogListResult` | 在线更新设备工作区/权限（`mlca devices update`）或检测到 Exit Node 状态变更时即时推送最新可见目录与角色 |
+| `session.updated` | Server -> Client | 目标工作区 `view` | `{ session: SessionSummary }` | 通知获权工作区内的会话新建、状态、尺寸、`screenGen` 或弱提示变化 |
+| `session.detached` | Server -> Client | 目标工作区原订阅连接 | `{ sessionId, reason }` | 设备在线收窄工作区权限导致当前挂载会话被强制退订时推送通知 |
+| `session.closed` | Server -> Client | 目标工作区 `view` | `{ sessionId, workspaceId }` | 通知获权工作区内的托管会话已被关闭销毁 |
 | `session.write_lease_changed` | Server -> Client | 目标工作区 `view` | `{ sessionId, leaseEpoch, youAreWriter, writerReady, hasActiveWriter }` | 写锁归属或快照同步栅栏解锁变化通知 |
 
 ---

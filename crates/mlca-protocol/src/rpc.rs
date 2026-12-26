@@ -236,6 +236,8 @@ pub struct SessionCreateParams {
 #[serde(rename_all = "camelCase")]
 pub struct SessionCreateResult {
     pub session: SessionSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_node_warning: Option<ExitNodeWarning>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

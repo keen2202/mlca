@@ -283,27 +283,47 @@ mod windows_conpty {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+        CloseHandle, LocalFree, ERROR_IO_PENDING, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
+        STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
-    use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+        TOKEN_USER,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+        OPEN_EXISTING, PIPE_ACCESS_OUTBOUND,
+    };
     use windows_sys::Win32::System::Console::{
         ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON,
     };
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
-    use windows_sys::Win32::System::Pipes::CreatePipe;
-    use windows_sys::Win32::System::Threading::{
-        CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
-        InitializeProcThreadAttributeList, ResumeThread, TerminateProcess,
-        UpdateProcThreadAttribute, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-        EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-        STARTUPINFOEXW,
+    use windows_sys::Win32::System::Pipes::{
+        CreateNamedPipeW, CreatePipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+        PIPE_TYPE_BYTE, PIPE_WAIT,
     };
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess,
+        GetExitCodeProcess, InitializeProcThreadAttributeList, OpenProcessToken, ResetEvent,
+        ResumeThread, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
+        PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTUPINFOEXW,
+    };
+
+    static CONPTY_PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
+    const WIN_WRITE_POLL_MS: u32 = 50;
 
     #[derive(Debug, Default)]
     pub struct WindowsConPtyDriver;
@@ -356,28 +376,77 @@ mod windows_conpty {
 
     struct WinPipeWriter {
         handle: OwnedHandle,
+        event: OwnedHandle,
     }
 
     impl PtyMasterWriter for WinPipeWriter {
         fn write_some(&mut self, buf: &[u8]) -> io::Result<usize> {
-            let mut written: u32 = 0;
-            // Write in bounded 4 KiB slices (matching UnixPtyWriter) so write-lock preemption
-            // or device revocation can abort large pastes between chunks cleanly (`docs/03 §1.3`).
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            // Write in bounded 4 KiB slices with a 50ms overlapped wait (matching UnixPtyWriter's
+            // 50ms `poll(POLLOUT)` + `WouldBlock` behavior) so write-lock preemption, revocation,
+            // and the 2-second full-pipe timeout work identically on Windows (`docs/03 §1.3`).
             let to_write = buf.len().min(4096) as u32;
-            // SAFETY: valid pipe handle and readable buffer slice.
+            let mut written: u32 = 0;
+            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+            overlapped.hEvent = self.event.0;
+
+            // SAFETY: resetting our exclusively-owned manual-reset event before issuing overlapped I/O.
+            unsafe {
+                ResetEvent(self.event.0);
+            }
+
+            // SAFETY: `self.handle` is an overlapped outbound pipe handle and `buf[..to_write]`
+            // remains alive until either immediate completion or `GetOverlappedResult(..., 1)` drains.
             let ok = unsafe {
                 WriteFile(
                     self.handle.0,
                     buf.as_ptr(),
                     to_write,
                     &mut written,
-                    null_mut(),
+                    &mut overlapped,
                 )
             };
-            if ok == 0 {
-                return Err(io::Error::last_os_error());
+            if ok != 0 {
+                return Ok(written as usize);
             }
-            Ok(written as usize)
+
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+                return Err(err);
+            }
+
+            // SAFETY: waiting up to 50ms on our valid manual-reset event handle.
+            let wait = unsafe { WaitForSingleObject(self.event.0, WIN_WRITE_POLL_MS) };
+            if wait == WAIT_OBJECT_0 {
+                let mut transferred: u32 = 0;
+                // SAFETY: overlapped operation signaled completion.
+                let res_ok =
+                    unsafe { GetOverlappedResult(self.handle.0, &overlapped, &mut transferred, 0) };
+                if res_ok == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                return Ok(transferred as usize);
+            }
+
+            let wait_err = if wait == WAIT_TIMEOUT {
+                io::Error::from(io::ErrorKind::WouldBlock)
+            } else {
+                io::Error::last_os_error()
+            };
+
+            // SAFETY: MUST cancel pending overlapped I/O and block in `GetOverlappedResult(..., 1)`
+            // until the kernel releases `&overlapped` and `buf` before returning from this stack frame.
+            let mut transferred: u32 = 0;
+            let res_ok = unsafe {
+                let _ = CancelIoEx(self.handle.0, &overlapped);
+                GetOverlappedResult(self.handle.0, &overlapped, &mut transferred, 1)
+            };
+            if res_ok != 0 && transferred > 0 {
+                return Ok(transferred as usize);
+            }
+            Err(wait_err)
         }
     }
 
@@ -529,27 +598,159 @@ mod windows_conpty {
         block
     }
 
+    struct OwnerSecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+    impl Drop for OwnerSecurityDescriptor {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: freeing SDDL-allocated security descriptor via LocalFree.
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    fn current_user_sddl_descriptor() -> io::Result<OwnerSecurityDescriptor> {
+        let mut token: HANDLE = null_mut();
+        // SAFETY: opening current process token for read query.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token_owned = OwnedHandle(token);
+
+        let mut needed: u32 = 0;
+        // SAFETY: first call probes required buffer length for TokenUser.
+        unsafe {
+            let _ = GetTokenInformation(token_owned.0, TokenUser, null_mut(), 0, &mut needed);
+        }
+        if needed == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buf = vec![0u8; needed as usize];
+        // SAFETY: reading TokenUser into properly sized buffer.
+        if unsafe {
+            GetTokenInformation(
+                token_owned.0,
+                TokenUser,
+                buf.as_mut_ptr() as *mut _,
+                needed,
+                &mut needed,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+
+        let sid_str = unsafe {
+            let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+            let mut raw_sid_w: *mut u16 = null_mut();
+            if ConvertSidToStringSidW(token_user.User.Sid, &mut raw_sid_w) == 0
+                || raw_sid_w.is_null()
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let mut len = 0usize;
+            while *raw_sid_w.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(raw_sid_w, len);
+            let rendered = String::from_utf16_lossy(slice);
+            LocalFree(raw_sid_w as *mut _);
+            rendered
+        };
+
+        // Protected DACL granting Generic All strictly to the current user SID.
+        let sddl_wide = to_wide_nul(&format!("D:P(A;;GA;;;{sid_str})"));
+        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: converting valid NUL-terminated SDDL string into a Win32 security descriptor.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                null_mut(),
+            )
+        };
+        if ok == 0 || sd.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnerSecurityDescriptor(sd))
+    }
+
+    /// Creates a local owner-only ConPTY input pipe whose write end supports `FILE_FLAG_OVERLAPPED`
+    /// (anonymous Win32 `CreatePipe` does not support overlapped I/O) and a manual-reset wait event.
+    fn create_overlapped_conpty_input_pipe(
+    ) -> io::Result<(OwnedHandle, OwnedHandle, OwnedHandle)> {
+        let owner_sd = current_user_sddl_descriptor()?;
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: owner_sd.0,
+            bInheritHandle: 0,
+        };
+        let seq = CONPTY_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pipe_name = format!(r"\\.\pipe\mlca-conpty-in-{}-{seq}", std::process::id());
+        let pipe_wide = to_wide_nul(&pipe_name);
+
+        // SAFETY: creating single-instance, local-only, owner-DACL overlapped outbound pipe.
+        let in_write = unsafe {
+            CreateNamedPipeW(
+                pipe_wide.as_ptr(),
+                PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                4096,
+                4096,
+                0,
+                &sa,
+            )
+        };
+        if in_write.is_null() || in_write == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let in_write_owned = OwnedHandle(in_write);
+
+        // SAFETY: opening the synchronous read endpoint of our private pipe for ConPTY.
+        let in_read = unsafe {
+            CreateFileW(
+                pipe_wide.as_ptr(),
+                GENERIC_READ,
+                0,
+                null(),
+                OPEN_EXISTING,
+                0,
+                null_mut(),
+            )
+        };
+        if in_read.is_null() || in_read == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let in_read_owned = OwnedHandle(in_read);
+
+        // SAFETY: creating an unnamed manual-reset event for overlapped `WriteFile` waits.
+        let write_event = unsafe { CreateEventW(null(), 1, 0, null()) };
+        if write_event.is_null() || write_event == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let write_event_owned = OwnedHandle(write_event);
+
+        Ok((in_read_owned, in_write_owned, write_event_owned))
+    }
+
     impl PtyDriver for WindowsConPtyDriver {
         fn spawn(&self, spec: &PtySpawnSpec) -> io::Result<SpawnedPty> {
-            let mut in_read: HANDLE = null_mut();
-            let mut in_write: HANDLE = null_mut();
+            let (in_read_owned, in_write_owned, in_write_event) =
+                create_overlapped_conpty_input_pipe()?;
             let mut out_read: HANDLE = null_mut();
             let mut out_write: HANDLE = null_mut();
 
-            // SAFETY: creating two anonymous pipes for ConPTY I/O.
+            // SAFETY: creating anonymous pipe for ConPTY stdout reader.
             unsafe {
-                if CreatePipe(&mut in_read, &mut in_write, null(), 0) == 0 {
-                    return Err(io::Error::last_os_error());
-                }
                 if CreatePipe(&mut out_read, &mut out_write, null(), 0) == 0 {
-                    CloseHandle(in_read);
-                    CloseHandle(in_write);
                     return Err(io::Error::last_os_error());
                 }
             }
 
-            let in_read_owned = OwnedHandle(in_read);
-            let in_write_owned = OwnedHandle(in_write);
             let out_read_owned = OwnedHandle(out_read);
             let out_write_owned = OwnedHandle(out_write);
 
@@ -664,6 +865,7 @@ mod windows_conpty {
                 }),
                 writer: Box::new(WinPipeWriter {
                     handle: in_write_owned,
+                    event: in_write_event,
                 }),
                 control: Arc::new(WinConPtyControl {
                     hpc: Mutex::new(Some(hpc)),

@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
 use crate::admin_ipc::resolve_data_dir;
 use crate::security::enforce_unprivileged_execution;
 
@@ -337,7 +338,7 @@ pub async fn run_doctor_with_config_path(
         }
     }
 
-    // 7. Pre-registered tool executable checks
+    // 7. Pre-registered tool executable checks across ALL bound local & WSL2 workspaces
     for tool in &config.tools {
         let check_name = format!("tool.{}", tool.id);
         let targets_local = tool.allowed_workspaces.iter().any(|ws_id| {
@@ -346,69 +347,100 @@ pub async fn run_doctor_with_config_path(
                 .map(|w| w.kind == WorkspaceKind::Local)
                 .unwrap_or(false)
         });
-        if targets_local {
-            match check_local_executable(&tool.program) {
-                Ok(resolved) => checks.push(DoctorCheck {
-                    name: check_name,
-                    status: CheckStatus::Pass,
-                    detail: format!("executable ready ({:?}): {resolved}", tool.family),
-                }),
-                Err(reason) => checks.push(DoctorCheck {
-                    name: check_name,
-                    status: CheckStatus::Fail,
-                    detail: format!("local tool '{}' unusable: {reason}", tool.program),
-                }),
-            }
-        } else {
-            let mut wsl_status = CheckStatus::Pass;
-            let mut wsl_detail = format!(
-                "WSL2-scoped tool ({:?}); binary '{}' validated inside WSL at launch",
-                tool.family, tool.program
-            );
-            if wsl_probe.supports_path_checks() {
-                if let Some(first_wsl) = tool.allowed_workspaces.iter().find_map(|ws_id| {
-                    config
-                        .workspace(ws_id)
-                        .filter(|w| w.kind == WorkspaceKind::Wsl2)
-                }) {
-                    if let (Some(distro), Some(user)) =
-                        (first_wsl.distro.as_deref(), first_wsl.wsl_user.as_deref())
-                    {
-                        match wsl_probe.run_wsl_exec(
-                            distro,
-                            user,
-                            &["/usr/bin/test", "-x", &tool.program],
-                        ) {
-                            Ok(out) if out.exit_code == 0 => {
-                                wsl_detail = format!(
-                                    "WSL2 executable ready ({:?}) in {}: {}",
-                                    tool.family, distro, tool.program
-                                );
-                            }
-                            Ok(_) => {
-                                wsl_status = CheckStatus::Fail;
-                                wsl_detail = format!(
-                                    "WSL2 tool '{}' not found or not executable in distro '{}'",
-                                    tool.program, distro
-                                );
-                            }
-                            Err(err) => {
-                                wsl_status = CheckStatus::Warn;
-                                wsl_detail = format!(
-                                    "WSL2 tool '{}' probe skipped ({err})",
-                                    tool.program
-                                );
-                            }
-                        }
+
+        let mut wsl_targets: Vec<(String, String)> = Vec::new();
+        for ws_id in &tool.allowed_workspaces {
+            if let Some(ws) = config
+                .workspace(ws_id)
+                .filter(|w| w.kind == WorkspaceKind::Wsl2)
+            {
+                if let (Some(distro), Some(user)) = (ws.distro.as_deref(), ws.wsl_user.as_deref()) {
+                    let pair = (distro.to_owned(), user.to_owned());
+                    if !wsl_targets.contains(&pair) {
+                        wsl_targets.push(pair);
                     }
                 }
             }
-            checks.push(DoctorCheck {
-                name: check_name,
-                status: wsl_status,
-                detail: wsl_detail,
-            });
         }
+
+        let mut agg_status = CheckStatus::Pass;
+        let mut details: Vec<String> = Vec::new();
+
+        if targets_local {
+            match check_local_executable(&tool.program) {
+                Ok(resolved) => {
+                    details.push(format!("executable ready ({:?}): {resolved}", tool.family));
+                }
+                Err(reason) => {
+                    agg_status = CheckStatus::Fail;
+                    details.push(format!("local tool '{}' unusable: {reason}", tool.program));
+                }
+            }
+        }
+
+        for (distro, user) in &wsl_targets {
+            if wsl_probe.supports_path_checks() {
+                let probe_res = if tool.program.contains('/') {
+                    wsl_probe.run_wsl_exec(distro, user, &["/usr/bin/test", "-x", &tool.program])
+                } else {
+                    // Bare `$PATH` executable name (`wsl.exe --exec` searches Linux `$PATH`):
+                    // pass `tool.program` strictly as positional `$1` with zero shell interpolation.
+                    wsl_probe.run_wsl_exec(
+                        distro,
+                        user,
+                        &[
+                            "/bin/sh",
+                            "-lc",
+                            "command -v -- \"$1\" >/dev/null 2>&1",
+                            "mlca-probe",
+                            &tool.program,
+                        ],
+                    )
+                };
+                match probe_res {
+                    Ok(out) if out.exit_code == 0 => {
+                        details.push(format!(
+                            "WSL2 executable ready ({:?}) in {distro}: {}",
+                            tool.family, tool.program
+                        ));
+                    }
+                    Ok(_) => {
+                        agg_status = CheckStatus::Fail;
+                        details.push(format!(
+                            "WSL2 tool '{}' not found or not executable in distro '{distro}'",
+                            tool.program
+                        ));
+                    }
+                    Err(err) => {
+                        if agg_status != CheckStatus::Fail {
+                            agg_status = CheckStatus::Warn;
+                        }
+                        details.push(format!(
+                            "WSL2 tool '{}' probe skipped in '{distro}' ({err})",
+                            tool.program
+                        ));
+                    }
+                }
+            } else {
+                details.push(format!(
+                    "WSL2-scoped tool ({:?} in {distro}); binary '{}' validated inside WSL at launch",
+                    tool.family, tool.program
+                ));
+            }
+        }
+
+        if details.is_empty() {
+            details.push(format!(
+                "pre-registered tool ({:?}): {}",
+                tool.family, tool.program
+            ));
+        }
+
+        checks.push(DoctorCheck {
+            name: check_name,
+            status: agg_status,
+            detail: details.join("; "),
+        });
     }
 
     // 8. Secret & config file permission hygiene (`docs/02 §1.2`) when auditing a host config file

@@ -1,6 +1,6 @@
 # MLCA — 面向私网的轻量 AI 编程工具远程控制底座
 
-**MLCA**（*Mobile & Local Coding-Agent Bridge*）是一套运行在用户私有 Tailnet 内的轻量级会话托管与跨设备访问设计方案（当前处于架构与协议定稿阶段，各平台与工具组合均待实机验收）。它旨在让开发者通过手机或电脑，在受控权限边界内查看和操作运行于 **Windows + WSL2、本地电脑或远程 Linux 服务器** 上的原生 AI 编程工具（如 **OpenAI Codex**、**Claude Code**、**Google Antigravity (`agy`)**、**DeepSeek Harness (`dsh`)** 等）。
+**MLCA**（*Mobile & Local Coding-Agent Bridge*）是一套运行在用户私有 Tailnet 内的轻量级会话托管与跨设备访问系统（当前阶段一与阶段二核心 Rust 守护进程、PWA 网页控制端与自动化端到端验收套件已编码完成，各宿主平台与 AI 工具真机组合待按实机清单逐项验收签收）。它旨在让开发者通过手机或电脑，在受控权限边界内查看和操作运行于 **Windows + WSL2、本地电脑或远程 Linux 服务器** 上的原生 AI 编程工具（如 **OpenAI Codex**、**Claude Code**、**Google Antigravity (`agy`)**、**DeepSeek Harness (`dsh`)** 等）。
 
 > [!IMPORTANT]
 > **设计收敛原则**：**“只走私网、只开必要能力、按工作区授权并按设备即时撤销、MLCA 自身默认不额外保存终端正文。”**
@@ -84,3 +84,5 @@ flowchart LR
    “独立进程 + 权限声明 ≠ OS 沙箱”定性、无回写权限的内置只读适配器、零路径/零正文状态通知，以及第三方插件开放前的内核级隔离实测标准。
 6. **[06 - 渐进式路线图、推荐目录结构与预登记配置规范](docs/06-roadmap-and-project-structure.md)**
    “一个宿主 × 一个 CLI”阶段一详尽验收表（含 WSL 默认 `root` 拦截、票据到期与并发撤销、两端接力快照与队列截断实测）、工程目录规划与含 `wsl_user` 的 `config.toml` 范例。
+7. **[07 - 真机部署预检与阶段一/二实机签收操作手册](docs/07-hardware-acceptance-runbook.md)**
+   面向 Windows 11 + WSL2 + Tailnet MagicDNS HTTPS + iOS Safari / Android Chrome 的 `mlca config init`、`mlca doctor` 诊断预检与四大放行门禁真机实测步骤。

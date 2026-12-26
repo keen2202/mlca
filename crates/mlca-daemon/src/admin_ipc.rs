@@ -288,13 +288,13 @@ pub fn spawn_admin_ipc_server(
 
     #[cfg(windows)]
     {
-        use tokio::net::windows::named_pipe::ServerOptions;
         let pipe_name = endpoint;
-        // Pre-bind first pipe instance to validate name immediately.
-        let mut server = ServerOptions::new()
-            .first_pipe_instance(true)
-            .create(&pipe_name)?;
+        let owner_sd = win_pipe_acl::OwnerSecurityDescriptor::for_current_user()?;
+        // Pre-bind first pipe instance with strict current-user-only DACL & remote client rejection.
+        let mut server =
+            win_pipe_acl::create_owner_only_pipe_instance(&pipe_name, true, &owner_sd)?;
         let handle = tokio::spawn(async move {
+            let owner_sd = owner_sd;
             loop {
                 if let Err(err) = server.connect().await {
                     warn!(error = %err, "admin named pipe connect failed");
@@ -307,7 +307,7 @@ pub fn spawn_admin_ipc_server(
                 tokio::spawn(async move {
                     serve_single_admin_stream(connected, cfg, reg, sm).await;
                 });
-                match ServerOptions::new().create(&pipe_name) {
+                match win_pipe_acl::create_owner_only_pipe_instance(&pipe_name, false, &owner_sd) {
                     Ok(next) => server = next,
                     Err(err) => {
                         warn!(error = %err, "admin named pipe re-create failed");
@@ -317,6 +317,146 @@ pub fn spawn_admin_ipc_server(
             }
         });
         Ok(handle)
+    }
+}
+
+#[cfg(windows)]
+mod win_pipe_acl {
+    use std::ffi::{c_void, OsStr};
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+        TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    /// RAII wrapper around a Win32 security descriptor granting access strictly to the current user SID.
+    pub(super) struct OwnerSecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+    // SAFETY: The underlying Win32 `SECURITY_DESCRIPTOR` buffer is immutable after creation
+    // and freed once on `Drop` via `LocalFree`.
+    unsafe impl Send for OwnerSecurityDescriptor {}
+    unsafe impl Sync for OwnerSecurityDescriptor {}
+
+    impl Drop for OwnerSecurityDescriptor {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: freeing SDDL-allocated security descriptor via LocalFree.
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    impl OwnerSecurityDescriptor {
+        pub(super) fn for_current_user() -> io::Result<Self> {
+            let mut token: HANDLE = null_mut();
+            // SAFETY: opening current process token with TOKEN_QUERY.
+            if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            let mut needed: u32 = 0;
+            // SAFETY: probing required buffer size for TokenUser.
+            unsafe {
+                let _ = GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
+            }
+            if needed == 0 {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    CloseHandle(token);
+                }
+                return Err(err);
+            }
+
+            let mut buf = vec![0u8; needed as usize];
+            // SAFETY: retrieving TokenUser into properly sized buffer.
+            let got = unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenUser,
+                    buf.as_mut_ptr() as *mut _,
+                    needed,
+                    &mut needed,
+                )
+            };
+            unsafe {
+                CloseHandle(token);
+            }
+            if got == 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            let sid_str = unsafe {
+                let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+                let mut raw_sid_w: *mut u16 = null_mut();
+                if ConvertSidToStringSidW(token_user.User.Sid, &mut raw_sid_w) == 0
+                    || raw_sid_w.is_null()
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                let mut len = 0usize;
+                while *raw_sid_w.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(raw_sid_w, len);
+                let rendered = String::from_utf16_lossy(slice);
+                LocalFree(raw_sid_w as *mut _);
+                rendered
+            };
+
+            // Protected DACL granting Generic All strictly to the current user SID (matching Unix 0600).
+            let sddl = format!("D:P(A;;GA;;;{sid_str})");
+            let sddl_wide: Vec<u16> = OsStr::new(&sddl)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+            // SAFETY: converting valid NUL-terminated SDDL string into a Win32 security descriptor.
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl_wide.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    null_mut(),
+                )
+            };
+            if ok == 0 || sd.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(sd))
+        }
+    }
+
+    pub(super) fn create_owner_only_pipe_instance(
+        pipe_name: &str,
+        first_instance: bool,
+        owner_sd: &OwnerSecurityDescriptor,
+    ) -> io::Result<NamedPipeServer> {
+        let mut sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: owner_sd.0,
+            bInheritHandle: 0,
+        };
+        let mut opts = ServerOptions::new();
+        opts.first_pipe_instance(first_instance)
+            .reject_remote_clients(true);
+        // SAFETY: `sa` points to a valid `SECURITY_ATTRIBUTES` referencing `owner_sd.0` for the duration of `CreateNamedPipeW`.
+        unsafe {
+            opts.create_with_security_attributes_raw(
+                pipe_name,
+                &mut sa as *mut SECURITY_ATTRIBUTES as *mut c_void,
+            )
+        }
     }
 }
 

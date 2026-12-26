@@ -1213,6 +1213,7 @@ impl ManagedSession {
             inner.state = SessionState::Exited;
             inner.attention_hint = AttentionHint::None;
             inner.ring_buffer.clear_and_zeroize();
+            inner.screen.clear_and_reset();
             let (wg_lock, _) = &*self.write_gate;
             let wg = wg_lock.lock().expect("write_gate poisoned");
             broadcast_session_updated_locked(self, &inner, &wg);

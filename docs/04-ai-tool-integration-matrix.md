@@ -3,7 +3,7 @@
 本文档定义 MLCA 对 **OpenAI Codex**、**Claude Code**、**Google Antigravity (`agy`)**、**DeepSeek Harness (`dsh`)** 等工具的接入边界、四要素待实测兼容表，以及对桌面端/Web 工作台与官方现成远程能力的定位区分。
 
 > [!IMPORTANT]
-> **当前验证状态诚实声明**：本项目当前处于架构与协议定稿阶段，**Windows、WSL2、远程 Linux 平台及表中所列四套 CLI 与桌面扩展目前均为「待实测（Pending Verification）」状态**。在对应组合完成真机弱网、非特权身份、单写者接力与撤销闭环实测并填入具体版本号之前，任何一项均不得对外表述为“已支持”。
+> **当前验证状态诚实声明**：本项目阶段一与阶段二核心守护进程、双平台 PTY 驱动（Unix PTY / Windows ConPTY）、PWA 前端及自动化验收测试套件已编码完成（含本地 Linux 非 `root` 环境下 `agy` CLI 受控 PTY 启动自动化冒烟测试）；但 **Windows + WSL2、远程 Linux 平台在真实 Tailnet + 手机浏览器（iOS Safari / Android Chrome）下的端到端组合及表中四套工具完整交互目前仍为「待实测（Pending Verification）」状态**。在对应组合按 [07-hardware-acceptance-runbook.md](07-hardware-acceptance-runbook.md) 完成真机弱网、非特权身份、单写者接力与撤销闭环实测并填入具体版本号之前，任何一项均不得对外表述为“已支持”。
 
 ---
 

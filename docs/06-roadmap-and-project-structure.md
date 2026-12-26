@@ -1,6 +1,6 @@
 # 06 - 渐进式路线图、推荐目录结构与预登记配置规范
 
-本文档按照**“先跑通最小高可信闭环（一个宿主 × 一个 CLI），再逐项实测扩平台与工具覆盖，最后对高阶模块分设独立验收门槛”**的工程节奏，定义 MLCA 的研发路线图（当前全部阶段均处于架构定稿、待编码与实机验收状态）、工程目录结构以及宿主机预登记配置文件标准。
+本文档按照**“先跑通最小高可信闭环（一个宿主 × 一个 CLI），再逐项实测扩平台与工具覆盖，最后对高阶模块分设独立验收门槛”**的工程节奏，定义 MLCA 的研发路线图（当前阶段一与阶段二核心 Crates、PWA 客户端及自动化验收测试已编码就绪，正处于真机 Tailnet 实测签收阶段；阶段三扩展模块默认锁定关闭）、工程目录结构以及宿主机预登记配置文件标准。
 
 ---
 
@@ -76,11 +76,11 @@ mlca/
 ├── docs/                             # 架构、安全、协议与准入规范文档库 (01 ~ 06)
 │
 ├── crates/                           # === 阶段一 & 阶段二 核心 Crates ===
-│   ├── mlca-protocol/                # 二进制帧 (0x01~0x05, 0x10)、screen_gen 快照纪元与流控类型定义
+│   ├── mlca-protocol/                # 二进制帧 (0x01~0x05, 0x10, 0xFE/0xFF)、screen_gen 快照纪元、RPC 与配置强校验
 │   ├── mlca-authn-web/               # Layer 0 WhoIs、引导面/业务面路由隔离、WebAuthn、__Host- Cookie + 单次 ws_ticket 与连接期到期器
 │   ├── mlca-authz/                   # 预登记 Catalog 解析、按工作区 view/write/manage 裁决、按设备即时撤销与并发握手互斥锁
-│   ├── mlca-pty/                     # Unix PTY / Windows ConPTY + WSL 非 root 预检直连、vt100 快照渲染栅栏、串行 PTY 原子写入门禁、zeroize RingBuffer
-│   └── mlca-daemon/                  # 守护进程入口 (非 root/非管理员自检、`mlca start`、`mlca pair`、`mlca devices list/update/revoke`)
+│   ├── mlca-pty/                     # Unix PTY / Windows ConPTY (Overlapped 非阻塞写 + Job Object) + WSL 非 root 预检、vt100 快照渲染栅栏、zeroize RingBuffer
+│   └── mlca-daemon/                  # 守护进程与本地管理 CLI (`mlca start`、`mlca pair`、`mlca devices list/update/revoke`、`mlca sessions list/create/close`、`mlca doctor`、`mlca config init/validate`)
 │
 ├── web/                              # === 阶段一 共用 Tailnet 轻量网页端 ===
 │   └── pwa-client/                   # TypeScript + xterm.js 前端 (配对/登录/续期、快照渲染完成确认栅栏、‘未知’输入告警条、手动辅助按键栏)
@@ -104,6 +104,8 @@ refuse_privileged_execution = true
 # 网页端主会话空闲滑动超时与绝对硬超时 (到期未完成 WebAuthn reassert 将主动踢断已打开的 WebSocket)
 session_idle_ttl_secs = 7200   # 2 小时
 session_abs_ttl_secs  = 43200  # 12 小时
+# 可选：自定义受信任设备注册表 (devices.json) 与本机 Admin IPC 管道/套接字目录 (默认位于 config.toml 同级的 state/ 下)
+# data_dir = "C:/Users/dev/.config/mlca/state"
 
 [network]
 # 仅绑定宿主机 Tailscale 私网虚拟网卡 (100.64.0.0/10, fd7a:115c:a1e0::/48)

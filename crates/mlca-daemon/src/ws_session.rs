@@ -499,6 +499,9 @@ async fn handle_rpc_json(
                     WorkspacePerm::Manage,
                 ) {
                     Ok(authz) => {
+                        // Re-check global Tailscale Exit Node status right before launching a new session (`docs/02 §6.4`).
+                        let exit_node_warning =
+                            resolve_exit_node_warning(config, tailscale).await;
                         match session_manager.create_session(
                             &params.workspace_id,
                             &params.tool_id,
@@ -506,10 +509,32 @@ async fn handle_rpc_json(
                             params.rows,
                         ) {
                             Ok(sess) => {
+                                if exit_node_warning.is_some() {
+                                    let (workspaces, tools, workspace_roles) = auth_registry
+                                        .catalog()
+                                        .visible_for_device(&authz.allowed_workspaces, &authz.perms);
+                                    let catalog_res = CatalogListResult {
+                                        workspaces,
+                                        tools,
+                                        workspace_roles,
+                                        session_expires_at_ms: authz.expires_at_unix_ms,
+                                        exit_node_warning: exit_node_warning.clone(),
+                                    };
+                                    let notif = JsonRpcNotification::new(
+                                        "catalog.updated",
+                                        serde_json::to_value(catalog_res).unwrap_or_default(),
+                                    );
+                                    if let Ok(json) = serde_json::to_string(&notif) {
+                                        let _ = out_tx.send(WireFrame::ControlRpc { json });
+                                    }
+                                }
                                 let can_write = authz.perms.contains(&WorkspacePerm::Write);
                                 let summary = sess.summary_for(conn_id, can_write);
-                                Ok(serde_json::to_value(SessionCreateResult { session: summary })
-                                    .unwrap_or_default())
+                                Ok(serde_json::to_value(SessionCreateResult {
+                                    session: summary,
+                                    exit_node_warning,
+                                })
+                                .unwrap_or_default())
                             }
                             Err(e) => Err(map_session_error(e)),
                         }
