@@ -112,6 +112,12 @@
    - 在 Windows 11 宿主机运行 `cargo test -p mlca-plugin-sandbox` 实测 `windows_appcontainer_blocks_file_escape_write_network_and_child_spawn`，确认 0 能力 AppContainer + JobObject 100% 拦截越权读文件、白名单写文件、TCP 外联与子进程派生；
    - 在 `config.toml` 预登记 `[[plugins]]` 与 SHA-256 哈希后运行 `mlca doctor` 确认 `sandbox.gate3_kernel` 与 `plugin.<id>` 全部 `PASS`；
    - 在浏览器打开 **`沙箱插件`** 并切至 **`隔离 iframe 视图`**，在开发者工具确认 iframe 内脚本无法读取 `document.cookie`、`window.parent` 或发起 `fetch()`/`WebSocket`（被 CSP `connect-src 'none'` 与 opaque origin 阻断）；修改磁盘插件文件 1 字节后确认下次调用立即返回 `E_PLUGIN_INTEGRITY_FAILED` / `HTTP 409`。
+3. **独立原生客户端（`mlca-native`，Linux / Windows / macOS 真机）**：
+   - 在宿主机 `config.toml` 开启 `extensions.native_app_client = true` 并运行 `mlca doctor`，确认 `extension.native_app_client` 为 `PASS`；未开启时确认 `mlca pair --native` 被拒绝且 `/v1/native/*` 返回 `404`；
+   - 在客户端机器运行 `mlca-native keystore info`，核验目标平台密钥库就绪（Windows 使用 DPAPI `windows-dpapi`、macOS 使用 Keychain `macos-keychain`、Linux 桌面使用 `linux-secret-service`、无头 Linux/WSL2 自动降级至 `encrypted-file-vault` AES-256-GCM 60 万轮加密保险库）；
+   - 在宿主机执行 `./mlca pair --native --label "Dev-Laptop" --workspaces main --perms view,write,manage`，然后在客户端执行 `mlca-native pair --host <fqdn>:8443 --code <CODE>` 完成每宿主独立 `ES256` 密钥配对，并运行 `mlca devices list` 确认该设备标注为 `native(<keystore>)`；
+   - 运行 `mlca-native hosts status` 验证多 Tailnet 宿主并发视图；运行 `mlca-native attach --host <alias> <SESSION_ID> --write`，验证 `Ctrl+] w` 写锁接力（含与浏览器 PWA 互相夺锁）、`SyncPending` 快照栅栏、`Ctrl+] d` 干净退回原终端；
+   - 在宿主机分别执行短 TTL 到期不续期测试与 `./mlca devices revoke <NATIVE_DEVICE_ID>`，确认 `mlca-native` 准时收到 `4403`（要求重新登录）与 `4401`（禁止自动重连），且检查 `~/.config/mlca-native/` 中仅存 `hosts.toml` 与加密密钥文件（权限 `0600`），零明文私钥、零 Bearer 令牌、零终端正文。
 
 ---
 

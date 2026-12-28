@@ -143,7 +143,10 @@ async fn run_ws_connection(
                     Some(ConnectionControlEvent::SessionExpired) => {
                         break Some((WS_CLOSE_SESSION_EXPIRED, "session_expired"));
                     }
-                    Some(ConnectionControlEvent::SessionDeadlineUpdated { new_deadline_unix_ms }) => {
+                    Some(ConnectionControlEvent::SessionDeadlineUpdated {
+                        new_deadline_unix_ms,
+                        explicit_renewal,
+                    }) => {
                         let extended_past_warn =
                             new_deadline_unix_ms.saturating_sub(now_unix_ms()) > EXPIRING_SOON_LEAD_MS;
                         // Reset warning cooldown only when session was meaningfully extended beyond the warn window.
@@ -151,9 +154,10 @@ async fn run_ws_connection(
                             last_warn_sent_at = None;
                         }
                         deadline_ms = new_deadline_unix_ms;
-                        // Inform the browser console when expiry moved meaningfully so the top-bar
-                        // TTL countdown and expiring-soon banner stay accurate without keystroke spam.
-                        if deadline_ms >= last_pushed_deadline_ms.saturating_add(SESSION_EXPIRY_PUSH_DELTA_MS)
+                        // Always push immediately on explicit cryptographic reassert/renewal;
+                        // throttle background keystroke-sliding pushes to avoid spam.
+                        if explicit_renewal
+                            || deadline_ms >= last_pushed_deadline_ms.saturating_add(SESSION_EXPIRY_PUSH_DELTA_MS)
                             || (warned_for_deadline_ms != 0 && extended_past_warn)
                         {
                             last_pushed_deadline_ms = deadline_ms;

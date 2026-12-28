@@ -1,6 +1,6 @@
 # MLCA — 面向私网的轻量 AI 编程工具远程控制底座
 
-**MLCA**（*Mobile & Local Coding-Agent Bridge*）是一套运行在用户私有 Tailnet 内的轻量级会话托管与跨设备访问系统（当前阶段一/二核心守护进程与 PWA，以及阶段三 Gate 1/2/3 模块——含真实 OS 单窗口后端与跨平台内核沙箱外部插件宿主——均已编码并通过自动化端到端验收；各宿主平台与 AI 工具真机组合仍待按 [07-hardware-acceptance-runbook.md](docs/07-hardware-acceptance-runbook.md) 逐项实机签收）。它旨在让开发者通过手机或电脑，在受控权限边界内查看和操作运行于 **Windows + WSL2、本地电脑或远程 Linux 服务器** 上的原生 AI 编程工具（如 **OpenAI Codex**、**Claude Code**、**Google Antigravity (`agy`)**、**DeepSeek Harness (`dsh`)** 等）。
+**MLCA**（*Mobile & Local Coding-Agent Bridge*）是一套运行在用户私有 Tailnet 内的轻量级会话托管与跨设备访问系统（当前阶段一/二核心守护进程与 PWA，以及阶段三全套分设准入门槛模块——Gate 1 只读日志适配器与纯状态通知、Gate 2 DSH 独立 Origin 转发与真实 OS 单窗口串流、Gate 3 跨平台内核沙箱外部插件宿主、以及独立密钥库鉴权的多节点原生客户端 `mlca-native`——均已编码并通过自动化端到端验收；各宿主平台与 AI 工具真机组合仍待按 [07-hardware-acceptance-runbook.md](docs/07-hardware-acceptance-runbook.md) 逐项实机签收）。它旨在让开发者通过手机或电脑，在受控权限边界内查看和操作运行于 **Windows + WSL2、本地电脑或远程 Linux 服务器** 上的原生 AI 编程工具（如 **OpenAI Codex**、**Claude Code**、**Google Antigravity (`agy`)**、**DeepSeek Harness (`dsh`)** 等）。
 
 > [!IMPORTANT]
 > **设计收敛原则**：**“只走私网、只开必要能力、按工作区授权并按设备即时撤销、MLCA 自身默认不额外保存终端正文。”**

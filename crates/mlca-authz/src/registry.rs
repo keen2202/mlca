@@ -1,7 +1,8 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use mlca_protocol::{
-    WorkspacePerm, PAIRING_CODE_TTL_SECS, PAIRING_MAX_FAILED_ATTEMPTS, WS_TICKET_TTL_SECS,
+    WorkspacePerm, NATIVE_BEARER_PREFIX, PAIRING_CODE_TTL_SECS, PAIRING_MAX_FAILED_ATTEMPTS,
+    WS_TICKET_TTL_SECS,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -45,11 +46,41 @@ pub enum WebAuthnPublicKey {
     EdDsa { pubkey: [u8; 32] },
 }
 
+/// Physical authentication surface binding for a trusted device (`docs/02 §3.4`).
+/// WebAuthn (browser) and NativeKey (OS keystore) devices are strictly non-interchangeable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceAuthKind {
+    #[default]
+    WebAuthn,
+    NativeKey,
+}
+
+impl DeviceAuthKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WebAuthn => "webauthn",
+            Self::NativeKey => "native",
+        }
+    }
+}
+
+/// Physical session transport kind preventing browser Cookie and native Bearer cross-use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SessionKind {
+    WebCookie,
+    NativeBearer,
+}
+
 /// Persisted trusted device metadata (contains ZERO terminal content).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustedDevice {
     pub device_id: String,
     pub label: String,
+    #[serde(default)]
+    pub auth_kind: DeviceAuthKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keystore_backend: Option<String>,
     #[serde(with = "b64url_bytes")]
     pub cred_id: Vec<u8>,
     pub public_key: WebAuthnPublicKey,
@@ -80,6 +111,8 @@ impl TrustedDevice {
         TrustedDeviceView {
             device_id: self.device_id.clone(),
             label: self.label.clone(),
+            auth_kind: self.auth_kind,
+            keystore_backend: self.keystore_backend.clone(),
             bound_tailscale_node_id: self.bound_tailscale_node_id.clone(),
             allowed_workspaces: self.allowed_workspaces.clone(),
             perms: self.perms.clone(),
@@ -94,6 +127,10 @@ impl TrustedDevice {
 pub struct TrustedDeviceView {
     pub device_id: String,
     pub label: String,
+    #[serde(default)]
+    pub auth_kind: DeviceAuthKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keystore_backend: Option<String>,
     pub bound_tailscale_node_id: String,
     pub allowed_workspaces: Vec<String>,
     pub perms: Vec<WorkspacePerm>,
@@ -106,6 +143,15 @@ pub struct TrustedDeviceView {
 pub struct DeviceRegistration {
     pub cred_id: Vec<u8>,
     pub public_key: WebAuthnPublicKey,
+    pub sign_count: u32,
+    pub bound_tailscale_node_id: String,
+}
+
+/// Input parameters for registering a newly paired independent native keystore device (`docs/02 §3.4`).
+#[derive(Debug, Clone)]
+pub struct NativeDeviceRegistration {
+    pub public_key: WebAuthnPublicKey,
+    pub keystore_backend: String,
     pub sign_count: u32,
     pub bound_tailscale_node_id: String,
 }
@@ -125,6 +171,8 @@ pub struct PairingCodeInfo {
     pub pairing_id: String,
     pub pairing_code: String,
     pub label: String,
+    #[serde(default)]
+    pub auth_kind: DeviceAuthKind,
     pub allowed_workspaces: Vec<String>,
     pub perms: Vec<WorkspacePerm>,
     pub expires_at_unix_ms: u64,
@@ -135,6 +183,7 @@ struct ActivePairingWindow {
     pairing_id: String,
     code_hash: [u8; 32],
     label: String,
+    auth_kind: DeviceAuthKind,
     allowed_workspaces: Vec<String>,
     perms: Vec<WorkspacePerm>,
     replace_device_id: Option<String>,
@@ -142,11 +191,13 @@ struct ActivePairingWindow {
     failed_attempts: u32,
 }
 
-/// In-memory authenticated browser session bound to `__Host-mlca_sid`.
+/// In-memory authenticated session bound either to `__Host-mlca_sid` (WebCookie) or `Authorization: Bearer` (NativeBearer).
 #[derive(Debug, Clone)]
 struct AuthSession {
+    kind: SessionKind,
     device_id: String,
     bound_tailscale_node_id: String,
+    idle_ttl_ms: u64,
     idle_exp_ms: u64,
     abs_exp_ms: u64,
 }
@@ -175,6 +226,7 @@ pub struct AuthSessionInfo {
 
 #[derive(Debug, Clone)]
 struct WsTicketRecord {
+    kind: SessionKind,
     sid_hash: SessionIdHash,
     device_id: String,
     bound_tailscale_node_id: String,
@@ -195,8 +247,12 @@ pub enum ConnectionControlEvent {
     DeviceRevoked,
     /// AuthSession expired or logged out: immediately close with `4403` and release locks.
     SessionExpired,
-    /// AuthSession was extended via WebAuthn reassert or sliding idle window.
-    SessionDeadlineUpdated { new_deadline_unix_ms: u64 },
+    /// AuthSession was extended via explicit reassert/renewal (`explicit_renewal = true`)
+    /// or sliding idle window (`explicit_renewal = false`).
+    SessionDeadlineUpdated {
+        new_deadline_unix_ms: u64,
+        explicit_renewal: bool,
+    },
     /// Device permissions/workspaces were updated online via `mlca devices update`.
     PermissionsUpdated {
         allowed_workspaces: Vec<String>,
@@ -268,6 +324,8 @@ pub enum AuthzError {
     },
     #[error("sign_count rollback detected")]
     SignCountRollback,
+    #[error("authentication surface kind mismatch between WebAuthn and native client")]
+    AuthKindMismatch,
     #[error("device registry persistence failed: {0}")]
     Persistence(String),
 }
@@ -296,6 +354,8 @@ pub struct UnifiedAuthRegistry {
     devices_file_path: PathBuf,
     idle_ttl_ms: u64,
     abs_ttl_ms: u64,
+    native_idle_ttl_ms: AtomicU64,
+    native_abs_ttl_ms: AtomicU64,
     next_conn_id: AtomicU64,
     state: RwLock<RegistryState>,
 }
@@ -326,16 +386,22 @@ impl UnifiedAuthRegistry {
             let parsed: DevicesFile = serde_json::from_str(&raw)
                 .map_err(|e| AuthzError::Persistence(e.to_string()))?;
             for dev in parsed.devices {
-                cred_to_device.insert(dev.cred_id.clone(), dev.device_id.clone());
+                if dev.auth_kind == DeviceAuthKind::WebAuthn && !dev.cred_id.is_empty() {
+                    cred_to_device.insert(dev.cred_id.clone(), dev.device_id.clone());
+                }
                 devices.insert(dev.device_id.clone(), dev);
             }
         }
 
+        let idle_ttl_ms = idle_ttl_secs.saturating_mul(1000);
+        let abs_ttl_ms = abs_ttl_secs.saturating_mul(1000);
         Ok(Arc::new(Self {
             catalog,
             devices_file_path,
-            idle_ttl_ms: idle_ttl_secs.saturating_mul(1000),
-            abs_ttl_ms: abs_ttl_secs.saturating_mul(1000),
+            idle_ttl_ms,
+            abs_ttl_ms,
+            native_idle_ttl_ms: AtomicU64::new(idle_ttl_ms),
+            native_abs_ttl_ms: AtomicU64::new(abs_ttl_ms),
             next_conn_id: AtomicU64::new(1),
             state: RwLock::new(RegistryState {
                 devices,
@@ -346,6 +412,22 @@ impl UnifiedAuthRegistry {
                 active_connections: HashMap::new(),
             }),
         }))
+    }
+
+    /// Configures optional tighter TTL bounds for Stage 3 independent native bearer sessions.
+    pub fn configure_native_ttls(&self, idle_secs: u64, abs_secs: u64) {
+        self.native_idle_ttl_ms
+            .store(idle_secs.saturating_mul(1000), Ordering::Relaxed);
+        self.native_abs_ttl_ms
+            .store(abs_secs.saturating_mul(1000), Ordering::Relaxed);
+    }
+
+    pub fn native_idle_ttl_ms(&self) -> u64 {
+        self.native_idle_ttl_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn native_abs_ttl_ms(&self) -> u64 {
+        self.native_abs_ttl_ms.load(Ordering::Relaxed)
     }
 
     pub fn catalog(&self) -> &Catalog {
@@ -360,14 +442,33 @@ impl UnifiedAuthRegistry {
         self.abs_ttl_ms
     }
 
-    /// Start a 60-second single-use pairing window (called via local `mlca pair`).
+    /// Start a 60-second single-use WebAuthn pairing window (called via local `mlca pair`).
     pub fn start_pairing(&self, req: PairingRequest) -> Result<PairingCodeInfo, AuthzError> {
-        self.start_pairing_at(req, now_unix_ms())
+        self.start_pairing_for_kind_at(req, DeviceAuthKind::WebAuthn, now_unix_ms())
     }
 
     pub fn start_pairing_at(
         &self,
         req: PairingRequest,
+        now_ms: u64,
+    ) -> Result<PairingCodeInfo, AuthzError> {
+        self.start_pairing_for_kind_at(req, DeviceAuthKind::WebAuthn, now_ms)
+    }
+
+    /// Start a 60-second single-use pairing window bound strictly to `auth_kind`
+    /// (`WebAuthn` for browser PWA vs `NativeKey` for Stage 3 independent native client).
+    pub fn start_pairing_for_kind(
+        &self,
+        req: PairingRequest,
+        auth_kind: DeviceAuthKind,
+    ) -> Result<PairingCodeInfo, AuthzError> {
+        self.start_pairing_for_kind_at(req, auth_kind, now_unix_ms())
+    }
+
+    pub fn start_pairing_for_kind_at(
+        &self,
+        req: PairingRequest,
+        auth_kind: DeviceAuthKind,
         now_ms: u64,
     ) -> Result<PairingCodeInfo, AuthzError> {
         self.catalog
@@ -403,6 +504,7 @@ impl UnifiedAuthRegistry {
             pairing_id: pairing_id.clone(),
             code_hash,
             label: req.label.clone(),
+            auth_kind,
             allowed_workspaces: req.allowed_workspaces.clone(),
             perms: normalized_perms.clone(),
             replace_device_id: req.replace_device_id,
@@ -414,21 +516,47 @@ impl UnifiedAuthRegistry {
             pairing_id,
             pairing_code,
             label: req.label,
+            auth_kind,
             allowed_workspaces: req.allowed_workspaces,
             perms: normalized_perms,
             expires_at_unix_ms,
         })
     }
 
-    /// Validate submitted pairing code during `/v1/auth/pair/begin`.
+    /// Validate submitted pairing code during `/v1/auth/pair/begin` (WebAuthn-only).
     /// Constant-time checked; 3 consecutive wrong attempts immediately invalidate the code (`docs/02 §3.1`).
     pub fn verify_pairing_code(&self, submitted_code: &str) -> Result<(String, String), AuthzError> {
-        self.verify_pairing_code_at(submitted_code, now_unix_ms())
+        self.verify_pairing_code_for_kind_at(
+            submitted_code,
+            DeviceAuthKind::WebAuthn,
+            now_unix_ms(),
+        )
     }
 
     pub fn verify_pairing_code_at(
         &self,
         submitted_code: &str,
+        now_ms: u64,
+    ) -> Result<(String, String), AuthzError> {
+        self.verify_pairing_code_for_kind_at(submitted_code, DeviceAuthKind::WebAuthn, now_ms)
+    }
+
+    /// Validate submitted pairing code during `/v1/native/auth/pair/begin` (NativeKey-only).
+    pub fn verify_native_pairing_code(
+        &self,
+        submitted_code: &str,
+    ) -> Result<(String, String), AuthzError> {
+        self.verify_pairing_code_for_kind_at(
+            submitted_code,
+            DeviceAuthKind::NativeKey,
+            now_unix_ms(),
+        )
+    }
+
+    pub fn verify_pairing_code_for_kind_at(
+        &self,
+        submitted_code: &str,
+        expected_kind: DeviceAuthKind,
         now_ms: u64,
     ) -> Result<(String, String), AuthzError> {
         let mut guard = self.state.write().expect("registry lock poisoned");
@@ -438,6 +566,9 @@ impl UnifiedAuthRegistry {
         if now_ms >= window.expires_at_unix_ms {
             guard.pairing_window = None;
             return Err(AuthzError::PairingExpired);
+        }
+        if window.auth_kind != expected_kind {
+            return Err(AuthzError::AuthKindMismatch);
         }
         let submitted_hash = sha256_bytes(submitted_code.as_bytes());
         let eq: bool = submitted_hash.ct_eq(&window.code_hash).into();
@@ -452,8 +583,8 @@ impl UnifiedAuthRegistry {
         Ok((window.pairing_id.clone(), window.label.clone()))
     }
 
-    /// Atomically consume pairing window, optionally replace old device, persist new trusted device,
-    /// and mint an initial in-memory `AuthSession` returning `(raw_sid_token, AuthSessionInfo)`.
+    /// Atomically consume a WebAuthn pairing window, optionally replace old device, persist new trusted device,
+    /// and mint an initial in-memory `WebCookie` `AuthSession` returning `(raw_sid_token, AuthSessionInfo)`.
     pub fn complete_pairing(
         &self,
         pairing_id: &str,
@@ -475,6 +606,9 @@ impl UnifiedAuthRegistry {
         if window.pairing_id != pairing_id {
             return Err(AuthzError::NoActivePairing);
         }
+        if window.auth_kind != DeviceAuthKind::WebAuthn {
+            return Err(AuthzError::AuthKindMismatch);
+        }
         if now_ms >= window.expires_at_unix_ms {
             guard.pairing_window = None;
             return Err(AuthzError::PairingExpired);
@@ -492,6 +626,8 @@ impl UnifiedAuthRegistry {
         let device = TrustedDevice {
             device_id: device_id.clone(),
             label: window.label.clone(),
+            auth_kind: DeviceAuthKind::WebAuthn,
+            keystore_backend: None,
             cred_id: reg.cred_id.clone(),
             public_key: reg.public_key,
             sign_count: reg.sign_count,
@@ -507,17 +643,84 @@ impl UnifiedAuthRegistry {
         guard.devices.insert(device.device_id.clone(), device.clone());
         persist_devices_locked(&self.devices_file_path, &guard.devices)?;
 
-        let (raw_token, info) = self.create_session_locked(&mut guard, &device, now_ms);
+        let (raw_token, info) =
+            self.create_session_locked(&mut guard, &device, SessionKind::WebCookie, now_ms);
         Ok((raw_token, info))
     }
 
-    /// Look up registered credentials bound to a specific Tailscale `StableNodeID` for WebAuthn login.
+    /// Atomically consume a NativeKey pairing window, optionally replace old device, persist new trusted native device,
+    /// and mint an initial in-memory `NativeBearer` `AuthSession` returning `(raw_bearer_token, AuthSessionInfo)`.
+    pub fn complete_native_pairing(
+        &self,
+        pairing_id: &str,
+        reg: NativeDeviceRegistration,
+    ) -> Result<(String, AuthSessionInfo), AuthzError> {
+        self.complete_native_pairing_at(pairing_id, reg, now_unix_ms())
+    }
+
+    pub fn complete_native_pairing_at(
+        &self,
+        pairing_id: &str,
+        reg: NativeDeviceRegistration,
+        now_ms: u64,
+    ) -> Result<(String, AuthSessionInfo), AuthzError> {
+        let mut guard = self.state.write().expect("registry lock poisoned");
+        let Some(window) = guard.pairing_window.as_ref() else {
+            return Err(AuthzError::NoActivePairing);
+        };
+        if window.pairing_id != pairing_id {
+            return Err(AuthzError::NoActivePairing);
+        }
+        if window.auth_kind != DeviceAuthKind::NativeKey {
+            return Err(AuthzError::AuthKindMismatch);
+        }
+        if now_ms >= window.expires_at_unix_ms {
+            guard.pairing_window = None;
+            return Err(AuthzError::PairingExpired);
+        }
+
+        // Single-use burn!
+        let window = guard.pairing_window.take().expect("checked Some");
+
+        if let Some(old_id) = window.replace_device_id.as_deref() {
+            revoke_device_locked(&mut guard, old_id);
+        }
+
+        let device_id = Uuid::new_v4().to_string();
+        let device = TrustedDevice {
+            device_id: device_id.clone(),
+            label: window.label.clone(),
+            auth_kind: DeviceAuthKind::NativeKey,
+            keystore_backend: Some(reg.keystore_backend),
+            cred_id: Vec::new(),
+            public_key: reg.public_key,
+            sign_count: reg.sign_count,
+            bound_tailscale_node_id: reg.bound_tailscale_node_id.clone(),
+            allowed_workspaces: window.allowed_workspaces,
+            perms: window.perms,
+            created_at_unix_ms: now_ms,
+        };
+
+        guard.devices.insert(device.device_id.clone(), device.clone());
+        persist_devices_locked(&self.devices_file_path, &guard.devices)?;
+
+        let (raw_token, info) =
+            self.create_session_locked(&mut guard, &device, SessionKind::NativeBearer, now_ms);
+        Ok((raw_token, info))
+    }
+
+    /// Look up registered WebAuthn credentials bound to a specific Tailscale `StableNodeID` for browser login.
+    /// Strictly excludes `DeviceAuthKind::NativeKey` devices.
     pub fn credentials_for_node(&self, stable_node_id: &str) -> Vec<Vec<u8>> {
         let guard = self.state.read().expect("registry lock poisoned");
         guard
             .devices
             .values()
-            .filter(|d| d.bound_tailscale_node_id == stable_node_id)
+            .filter(|d| {
+                d.auth_kind == DeviceAuthKind::WebAuthn
+                    && d.bound_tailscale_node_id == stable_node_id
+                    && !d.cred_id.is_empty()
+            })
             .map(|d| d.cred_id.clone())
             .collect()
     }
@@ -526,14 +729,32 @@ impl UnifiedAuthRegistry {
     /// (used to narrow `allowCredentials` during `/v1/auth/reassert`).
     pub fn credential_for_device(&self, device_id: &str) -> Option<Vec<u8>> {
         let guard = self.state.read().expect("registry lock poisoned");
-        guard.devices.get(device_id).map(|d| d.cred_id.clone())
+        guard
+            .devices
+            .get(device_id)
+            .filter(|d| d.auth_kind == DeviceAuthKind::WebAuthn && !d.cred_id.is_empty())
+            .map(|d| d.cred_id.clone())
     }
 
-    /// Look up trusted device by WebAuthn `cred_id` (used before cryptographic verification).
+    /// Look up trusted WebAuthn device by `cred_id` (strictly excludes `NativeKey` devices).
     pub fn find_device_by_cred_id(&self, cred_id: &[u8]) -> Option<TrustedDevice> {
         let guard = self.state.read().expect("registry lock poisoned");
         let dev_id = guard.cred_to_device.get(cred_id)?;
-        guard.devices.get(dev_id).cloned()
+        guard
+            .devices
+            .get(dev_id)
+            .filter(|d| d.auth_kind == DeviceAuthKind::WebAuthn)
+            .cloned()
+    }
+
+    /// Look up trusted `NativeKey` device by `device_id` (strictly excludes `WebAuthn` devices).
+    pub fn find_native_device(&self, device_id: &str) -> Option<TrustedDevice> {
+        let guard = self.state.read().expect("registry lock poisoned");
+        guard
+            .devices
+            .get(device_id)
+            .filter(|d| d.auth_kind == DeviceAuthKind::NativeKey)
+            .cloned()
     }
 
     /// Atomically finalize WebAuthn login after cryptographic signature verification:
@@ -560,6 +781,9 @@ impl UnifiedAuthRegistry {
             let Some(dev) = guard.devices.get_mut(device_id) else {
                 return Err(AuthzError::DeviceNotFound(device_id.to_owned()));
             };
+            if dev.auth_kind != DeviceAuthKind::WebAuthn {
+                return Err(AuthzError::AuthKindMismatch);
+            }
             if dev.bound_tailscale_node_id != peer_stable_node_id {
                 return Err(AuthzError::NodeMismatch);
             }
@@ -577,7 +801,57 @@ impl UnifiedAuthRegistry {
         if need_persist {
             let _ = persist_devices_locked(&self.devices_file_path, &guard.devices);
         }
-        let (raw_token, info) = self.create_session_locked(&mut guard, &device_clone, now_ms);
+        let (raw_token, info) = self.create_session_locked(
+            &mut guard,
+            &device_clone,
+            SessionKind::WebCookie,
+            now_ms,
+        );
+        Ok((raw_token, info))
+    }
+
+    /// Atomically finalize independent native keystore login after PoP signature verification:
+    /// verifies device is `NativeKey`, not concurrently revoked, node matches, and `new_sign_count > stored`.
+    pub fn complete_native_login(
+        &self,
+        device_id: &str,
+        peer_stable_node_id: &str,
+        new_sign_count: u32,
+    ) -> Result<(String, AuthSessionInfo), AuthzError> {
+        self.complete_native_login_at(device_id, peer_stable_node_id, new_sign_count, now_unix_ms())
+    }
+
+    pub fn complete_native_login_at(
+        &self,
+        device_id: &str,
+        peer_stable_node_id: &str,
+        new_sign_count: u32,
+        now_ms: u64,
+    ) -> Result<(String, AuthSessionInfo), AuthzError> {
+        let mut guard = self.state.write().expect("registry lock poisoned");
+        let device_clone = {
+            let Some(dev) = guard.devices.get_mut(device_id) else {
+                return Err(AuthzError::DeviceNotFound(device_id.to_owned()));
+            };
+            if dev.auth_kind != DeviceAuthKind::NativeKey {
+                return Err(AuthzError::AuthKindMismatch);
+            }
+            if dev.bound_tailscale_node_id != peer_stable_node_id {
+                return Err(AuthzError::NodeMismatch);
+            }
+            if new_sign_count <= dev.sign_count {
+                return Err(AuthzError::SignCountRollback);
+            }
+            dev.sign_count = new_sign_count;
+            dev.clone()
+        };
+        persist_devices_locked(&self.devices_file_path, &guard.devices)?;
+        let (raw_token, info) = self.create_session_locked(
+            &mut guard,
+            &device_clone,
+            SessionKind::NativeBearer,
+            now_ms,
+        );
         Ok((raw_token, info))
     }
 
@@ -610,12 +884,15 @@ impl UnifiedAuthRegistry {
         let sid_hash = SessionIdHash::from_raw_token(raw_sid_token);
         let mut guard = self.state.write().expect("registry lock poisoned");
 
-        // Validate session existence, ownership, node binding, and liveness BEFORE mutating
+        // Validate session existence, kind, ownership, node binding, and liveness BEFORE mutating
         // or persisting `dev.sign_count` on disk.
         {
             let Some(session) = guard.sessions.get(&sid_hash) else {
                 return Err(AuthzError::Unauthenticated);
             };
+            if session.kind != SessionKind::WebCookie {
+                return Err(AuthzError::Unauthenticated);
+            }
             if session.device_id != device_id {
                 return Err(AuthzError::Unauthenticated);
             }
@@ -632,6 +909,9 @@ impl UnifiedAuthRegistry {
             let Some(dev) = guard.devices.get_mut(device_id) else {
                 return Err(AuthzError::DeviceNotFound(device_id.to_owned()));
             };
+            if dev.auth_kind != DeviceAuthKind::WebAuthn {
+                return Err(AuthzError::AuthKindMismatch);
+            }
             if dev.bound_tailscale_node_id != peer_stable_node_id {
                 return Err(AuthzError::NodeMismatch);
             }
@@ -664,6 +944,7 @@ impl UnifiedAuthRegistry {
                     .control_tx
                     .send(ConnectionControlEvent::SessionDeadlineUpdated {
                         new_deadline_unix_ms: new_deadline,
+                        explicit_renewal: true,
                     });
             }
         }
@@ -679,13 +960,118 @@ impl UnifiedAuthRegistry {
         })
     }
 
-    /// Validate a `__Host-mlca_sid` cookie token and peer `WhoIs.StableNodeID`.
+    /// Extend an active `NativeBearer` session after keystore PoP renewal succeeds,
+    /// and notify all active native WebSockets bound to that session.
+    pub fn renew_native_session(
+        &self,
+        raw_bearer_token: &str,
+        device_id: &str,
+        peer_stable_node_id: &str,
+        new_sign_count: u32,
+    ) -> Result<AuthSessionInfo, AuthzError> {
+        self.renew_native_session_at(
+            raw_bearer_token,
+            device_id,
+            peer_stable_node_id,
+            new_sign_count,
+            now_unix_ms(),
+        )
+    }
+
+    pub fn renew_native_session_at(
+        &self,
+        raw_bearer_token: &str,
+        device_id: &str,
+        peer_stable_node_id: &str,
+        new_sign_count: u32,
+        now_ms: u64,
+    ) -> Result<AuthSessionInfo, AuthzError> {
+        let sid_hash = SessionIdHash::from_raw_token(raw_bearer_token);
+        let mut guard = self.state.write().expect("registry lock poisoned");
+
+        {
+            let Some(session) = guard.sessions.get(&sid_hash) else {
+                return Err(AuthzError::Unauthenticated);
+            };
+            if session.kind != SessionKind::NativeBearer {
+                return Err(AuthzError::Unauthenticated);
+            }
+            if session.device_id != device_id {
+                return Err(AuthzError::Unauthenticated);
+            }
+            if session.bound_tailscale_node_id != peer_stable_node_id {
+                return Err(AuthzError::NodeMismatch);
+            }
+            if session.is_expired(now_ms) {
+                guard.sessions.remove(&sid_hash);
+                return Err(AuthzError::SessionExpired);
+            }
+        }
+
+        let dev_clone = {
+            let Some(dev) = guard.devices.get_mut(device_id) else {
+                return Err(AuthzError::DeviceNotFound(device_id.to_owned()));
+            };
+            if dev.auth_kind != DeviceAuthKind::NativeKey {
+                return Err(AuthzError::AuthKindMismatch);
+            }
+            if dev.bound_tailscale_node_id != peer_stable_node_id {
+                return Err(AuthzError::NodeMismatch);
+            }
+            if new_sign_count <= dev.sign_count {
+                return Err(AuthzError::SignCountRollback);
+            }
+            dev.sign_count = new_sign_count;
+            dev.clone()
+        };
+        persist_devices_locked(&self.devices_file_path, &guard.devices)?;
+
+        let nat_idle = self.native_idle_ttl_ms();
+        let nat_abs = self.native_abs_ttl_ms();
+        let session = guard
+            .sessions
+            .get_mut(&sid_hash)
+            .expect("session verified above");
+        session.idle_ttl_ms = nat_idle;
+        session.idle_exp_ms = now_ms.saturating_add(nat_idle);
+        session.abs_exp_ms = now_ms.saturating_add(nat_abs);
+        let new_deadline = session.effective_deadline_ms();
+
+        for conn in guard.active_connections.values() {
+            if conn.sid_hash == sid_hash {
+                let _ = conn
+                    .control_tx
+                    .send(ConnectionControlEvent::SessionDeadlineUpdated {
+                        new_deadline_unix_ms: new_deadline,
+                        explicit_renewal: true,
+                    });
+            }
+        }
+
+        Ok(AuthSessionInfo {
+            sid_hash,
+            device_id: dev_clone.device_id,
+            label: dev_clone.label,
+            bound_tailscale_node_id: dev_clone.bound_tailscale_node_id,
+            allowed_workspaces: dev_clone.allowed_workspaces,
+            perms: dev_clone.perms,
+            expires_at_unix_ms: new_deadline,
+        })
+    }
+
+    /// Validate a `__Host-mlca_sid` cookie token and peer `WhoIs.StableNodeID` (WebCookie-only).
     pub fn validate_session_cookie(
         &self,
         raw_sid_token: &str,
         peer_stable_node_id: &str,
     ) -> Result<AuthSessionInfo, AuthzError> {
-        self.validate_session_cookie_at(raw_sid_token, peer_stable_node_id, now_unix_ms())
+        self.validate_session_for_kind_at(
+            raw_sid_token,
+            peer_stable_node_id,
+            SessionKind::WebCookie,
+            DeviceAuthKind::WebAuthn,
+            now_unix_ms(),
+        )
     }
 
     pub fn validate_session_cookie_at(
@@ -694,11 +1080,61 @@ impl UnifiedAuthRegistry {
         peer_stable_node_id: &str,
         now_ms: u64,
     ) -> Result<AuthSessionInfo, AuthzError> {
-        let sid_hash = SessionIdHash::from_raw_token(raw_sid_token);
+        self.validate_session_for_kind_at(
+            raw_sid_token,
+            peer_stable_node_id,
+            SessionKind::WebCookie,
+            DeviceAuthKind::WebAuthn,
+            now_ms,
+        )
+    }
+
+    /// Validate an independent native `Authorization: Bearer` token and peer `WhoIs.StableNodeID` (NativeBearer-only).
+    pub fn validate_native_bearer(
+        &self,
+        raw_bearer_token: &str,
+        peer_stable_node_id: &str,
+    ) -> Result<AuthSessionInfo, AuthzError> {
+        self.validate_session_for_kind_at(
+            raw_bearer_token,
+            peer_stable_node_id,
+            SessionKind::NativeBearer,
+            DeviceAuthKind::NativeKey,
+            now_unix_ms(),
+        )
+    }
+
+    pub fn validate_native_bearer_at(
+        &self,
+        raw_bearer_token: &str,
+        peer_stable_node_id: &str,
+        now_ms: u64,
+    ) -> Result<AuthSessionInfo, AuthzError> {
+        self.validate_session_for_kind_at(
+            raw_bearer_token,
+            peer_stable_node_id,
+            SessionKind::NativeBearer,
+            DeviceAuthKind::NativeKey,
+            now_ms,
+        )
+    }
+
+    fn validate_session_for_kind_at(
+        &self,
+        raw_token: &str,
+        peer_stable_node_id: &str,
+        expected_session_kind: SessionKind,
+        expected_device_kind: DeviceAuthKind,
+        now_ms: u64,
+    ) -> Result<AuthSessionInfo, AuthzError> {
+        let sid_hash = SessionIdHash::from_raw_token(raw_token);
         let guard = self.state.read().expect("registry lock poisoned");
         let Some(session) = guard.sessions.get(&sid_hash) else {
             return Err(AuthzError::Unauthenticated);
         };
+        if session.kind != expected_session_kind {
+            return Err(AuthzError::Unauthenticated);
+        }
         if session.bound_tailscale_node_id != peer_stable_node_id {
             return Err(AuthzError::NodeMismatch);
         }
@@ -708,6 +1144,9 @@ impl UnifiedAuthRegistry {
         let Some(dev) = guard.devices.get(&session.device_id) else {
             return Err(AuthzError::DeviceNotFound(session.device_id.clone()));
         };
+        if dev.auth_kind != expected_device_kind {
+            return Err(AuthzError::AuthKindMismatch);
+        }
         if dev.bound_tailscale_node_id != peer_stable_node_id {
             return Err(AuthzError::NodeMismatch);
         }
@@ -722,11 +1161,32 @@ impl UnifiedAuthRegistry {
         })
     }
 
-    /// Destroy `AuthSession`, purge its pending `ws_ticket`s, and immediately disconnect
+    /// Destroy `WebCookie` `AuthSession`, purge its pending `ws_ticket`s, and immediately disconnect
     /// active WebSockets bound to that session (`Close(4403, "session_expired")`).
     pub fn logout_session(&self, raw_sid_token: &str) {
         let sid_hash = SessionIdHash::from_raw_token(raw_sid_token);
-        self.expire_session_by_hash(sid_hash);
+        let is_web = {
+            let guard = self.state.read().expect("registry lock poisoned");
+            guard
+                .sessions
+                .get(&sid_hash)
+                .map(|s| s.kind == SessionKind::WebCookie)
+                .unwrap_or(false)
+        };
+        if is_web {
+            self.expire_session_by_hash(sid_hash);
+        }
+    }
+
+    /// Destroy a `NativeBearer` session belonging to `peer_stable_node_id` and kick its active native WebSockets (`4403`).
+    pub fn logout_native_session(
+        &self,
+        raw_bearer_token: &str,
+        peer_stable_node_id: &str,
+    ) -> Result<(), AuthzError> {
+        let info = self.validate_native_bearer(raw_bearer_token, peer_stable_node_id)?;
+        self.expire_session_by_hash(info.sid_hash);
+        Ok(())
     }
 
     pub fn expire_session_by_hash(&self, sid_hash: SessionIdHash) {
@@ -745,13 +1205,19 @@ impl UnifiedAuthRegistry {
         }
     }
 
-    /// Issue a 15-second single-use `ws_ticket` (`POST /v1/auth/ws-ticket`, `docs/02 §3.2`).
+    /// Issue a 15-second single-use `ws_ticket` for browser WebSocket upgrade (`POST /v1/auth/ws-ticket`).
     pub fn issue_ws_ticket(
         &self,
         raw_sid_token: &str,
         peer_stable_node_id: &str,
     ) -> Result<WsTicketIssued, AuthzError> {
-        self.issue_ws_ticket_at(raw_sid_token, peer_stable_node_id, now_unix_ms())
+        self.issue_ws_ticket_for_kind_at(
+            raw_sid_token,
+            peer_stable_node_id,
+            SessionKind::WebCookie,
+            DeviceAuthKind::WebAuthn,
+            now_unix_ms(),
+        )
     }
 
     pub fn issue_ws_ticket_at(
@@ -760,7 +1226,54 @@ impl UnifiedAuthRegistry {
         peer_stable_node_id: &str,
         now_ms: u64,
     ) -> Result<WsTicketIssued, AuthzError> {
-        let sid_hash = SessionIdHash::from_raw_token(raw_sid_token);
+        self.issue_ws_ticket_for_kind_at(
+            raw_sid_token,
+            peer_stable_node_id,
+            SessionKind::WebCookie,
+            DeviceAuthKind::WebAuthn,
+            now_ms,
+        )
+    }
+
+    /// Issue a 15-second single-use `ws_ticket` for native WebSocket upgrade (`POST /v1/native/auth/ws-ticket`).
+    pub fn issue_native_ws_ticket(
+        &self,
+        raw_bearer_token: &str,
+        peer_stable_node_id: &str,
+    ) -> Result<WsTicketIssued, AuthzError> {
+        self.issue_ws_ticket_for_kind_at(
+            raw_bearer_token,
+            peer_stable_node_id,
+            SessionKind::NativeBearer,
+            DeviceAuthKind::NativeKey,
+            now_unix_ms(),
+        )
+    }
+
+    pub fn issue_native_ws_ticket_at(
+        &self,
+        raw_bearer_token: &str,
+        peer_stable_node_id: &str,
+        now_ms: u64,
+    ) -> Result<WsTicketIssued, AuthzError> {
+        self.issue_ws_ticket_for_kind_at(
+            raw_bearer_token,
+            peer_stable_node_id,
+            SessionKind::NativeBearer,
+            DeviceAuthKind::NativeKey,
+            now_ms,
+        )
+    }
+
+    fn issue_ws_ticket_for_kind_at(
+        &self,
+        raw_token: &str,
+        peer_stable_node_id: &str,
+        expected_session_kind: SessionKind,
+        expected_device_kind: DeviceAuthKind,
+        now_ms: u64,
+    ) -> Result<WsTicketIssued, AuthzError> {
+        let sid_hash = SessionIdHash::from_raw_token(raw_token);
         let mut guard = self.state.write().expect("registry lock poisoned");
 
         // Opportunistically sweep expired tickets.
@@ -771,6 +1284,9 @@ impl UnifiedAuthRegistry {
         let Some(session) = guard.sessions.get(&sid_hash).cloned() else {
             return Err(AuthzError::Unauthenticated);
         };
+        if session.kind != expected_session_kind {
+            return Err(AuthzError::Unauthenticated);
+        }
         if session.bound_tailscale_node_id != peer_stable_node_id {
             return Err(AuthzError::NodeMismatch);
         }
@@ -781,6 +1297,9 @@ impl UnifiedAuthRegistry {
         let Some(dev) = guard.devices.get(&session.device_id) else {
             return Err(AuthzError::DeviceNotFound(session.device_id));
         };
+        if dev.auth_kind != expected_device_kind {
+            return Err(AuthzError::AuthKindMismatch);
+        }
         if dev.bound_tailscale_node_id != peer_stable_node_id {
             return Err(AuthzError::NodeMismatch);
         }
@@ -790,6 +1309,7 @@ impl UnifiedAuthRegistry {
         guard.ws_tickets.insert(
             ticket_hash,
             WsTicketRecord {
+                kind: expected_session_kind,
                 sid_hash,
                 device_id: session.device_id,
                 bound_tailscale_node_id: session.bound_tailscale_node_id,
@@ -803,7 +1323,7 @@ impl UnifiedAuthRegistry {
         })
     }
 
-    /// Atomically consume a single-use `ws_ticket`, re-verify session + device non-revocation + WhoIs,
+    /// Atomically consume a single-use browser `ws_ticket`, re-verify session + device non-revocation + WhoIs,
     /// AND register the active WebSocket connection inside the SAME write-lock critical section!
     /// Guarantees ZERO leaked connections under concurrent `revoke_device` (`docs/02 §3.3`).
     pub fn consume_ws_ticket_and_register(
@@ -812,10 +1332,12 @@ impl UnifiedAuthRegistry {
         raw_ws_ticket: &str,
         peer_stable_node_id: &str,
     ) -> Result<ActiveConnectionGuard, AuthzError> {
-        self.consume_ws_ticket_and_register_at(
+        self.consume_ws_ticket_for_kind_and_register_at(
             raw_sid_token,
             raw_ws_ticket,
             peer_stable_node_id,
+            SessionKind::WebCookie,
+            DeviceAuthKind::WebAuthn,
             now_unix_ms(),
         )
     }
@@ -827,7 +1349,62 @@ impl UnifiedAuthRegistry {
         peer_stable_node_id: &str,
         now_ms: u64,
     ) -> Result<ActiveConnectionGuard, AuthzError> {
-        let sid_hash = SessionIdHash::from_raw_token(raw_sid_token);
+        self.consume_ws_ticket_for_kind_and_register_at(
+            raw_sid_token,
+            raw_ws_ticket,
+            peer_stable_node_id,
+            SessionKind::WebCookie,
+            DeviceAuthKind::WebAuthn,
+            now_ms,
+        )
+    }
+
+    /// Atomically consume a single-use native `ws_ticket`, re-verify `NativeBearer` session +
+    /// `NativeKey` device non-revocation + WhoIs, AND register the active WebSocket connection
+    /// inside the SAME write-lock critical section!
+    pub fn consume_native_ws_ticket_and_register(
+        self: &Arc<Self>,
+        raw_bearer_token: &str,
+        raw_ws_ticket: &str,
+        peer_stable_node_id: &str,
+    ) -> Result<ActiveConnectionGuard, AuthzError> {
+        self.consume_ws_ticket_for_kind_and_register_at(
+            raw_bearer_token,
+            raw_ws_ticket,
+            peer_stable_node_id,
+            SessionKind::NativeBearer,
+            DeviceAuthKind::NativeKey,
+            now_unix_ms(),
+        )
+    }
+
+    pub fn consume_native_ws_ticket_and_register_at(
+        self: &Arc<Self>,
+        raw_bearer_token: &str,
+        raw_ws_ticket: &str,
+        peer_stable_node_id: &str,
+        now_ms: u64,
+    ) -> Result<ActiveConnectionGuard, AuthzError> {
+        self.consume_ws_ticket_for_kind_and_register_at(
+            raw_bearer_token,
+            raw_ws_ticket,
+            peer_stable_node_id,
+            SessionKind::NativeBearer,
+            DeviceAuthKind::NativeKey,
+            now_ms,
+        )
+    }
+
+    fn consume_ws_ticket_for_kind_and_register_at(
+        self: &Arc<Self>,
+        raw_token: &str,
+        raw_ws_ticket: &str,
+        peer_stable_node_id: &str,
+        expected_session_kind: SessionKind,
+        expected_device_kind: DeviceAuthKind,
+        now_ms: u64,
+    ) -> Result<ActiveConnectionGuard, AuthzError> {
+        let sid_hash = SessionIdHash::from_raw_token(raw_token);
         let ticket_hash = sha256_bytes(raw_ws_ticket.as_bytes());
         let mut guard = self.state.write().expect("registry lock poisoned");
 
@@ -835,6 +1412,9 @@ impl UnifiedAuthRegistry {
         let Some(ticket) = guard.ws_tickets.remove(&ticket_hash) else {
             return Err(AuthzError::InvalidWsTicket);
         };
+        if ticket.kind != expected_session_kind {
+            return Err(AuthzError::InvalidWsTicket);
+        }
         if now_ms >= ticket.expires_at_unix_ms {
             return Err(AuthzError::InvalidWsTicket);
         }
@@ -848,6 +1428,9 @@ impl UnifiedAuthRegistry {
         let Some(session) = guard.sessions.get(&sid_hash).cloned() else {
             return Err(AuthzError::Unauthenticated);
         };
+        if session.kind != expected_session_kind {
+            return Err(AuthzError::Unauthenticated);
+        }
         if session.is_expired(now_ms) {
             guard.sessions.remove(&sid_hash);
             return Err(AuthzError::SessionExpired);
@@ -856,6 +1439,9 @@ impl UnifiedAuthRegistry {
         let Some(dev) = guard.devices.get(&ticket.device_id).cloned() else {
             return Err(AuthzError::DeviceNotFound(ticket.device_id));
         };
+        if dev.auth_kind != expected_device_kind {
+            return Err(AuthzError::AuthKindMismatch);
+        }
         if dev.bound_tailscale_node_id != peer_stable_node_id {
             return Err(AuthzError::NodeMismatch);
         }
@@ -976,7 +1562,9 @@ impl UnifiedAuthRegistry {
                 return None;
             }
             let old_deadline = session.effective_deadline_ms();
-            let candidate = now_ms.saturating_add(self.idle_ttl_ms).min(session.abs_exp_ms);
+            let candidate = now_ms
+                .saturating_add(session.idle_ttl_ms)
+                .min(session.abs_exp_ms);
             if candidate < old_deadline.saturating_add(1_000) {
                 return Some(old_deadline);
             }
@@ -988,7 +1576,7 @@ impl UnifiedAuthRegistry {
             return None;
         }
         let old_deadline = session.effective_deadline_ms();
-        let candidate_idle = now_ms.saturating_add(self.idle_ttl_ms);
+        let candidate_idle = now_ms.saturating_add(session.idle_ttl_ms);
         session.idle_exp_ms = candidate_idle.min(session.abs_exp_ms);
         let new_deadline = session.effective_deadline_ms();
         if new_deadline >= old_deadline.saturating_add(1_000) {
@@ -998,6 +1586,7 @@ impl UnifiedAuthRegistry {
                         .control_tx
                         .send(ConnectionControlEvent::SessionDeadlineUpdated {
                             new_deadline_unix_ms: new_deadline,
+                            explicit_renewal: false,
                         });
                 }
             }
@@ -1082,15 +1671,29 @@ impl UnifiedAuthRegistry {
         &self,
         guard: &mut RegistryState,
         device: &TrustedDevice,
+        kind: SessionKind,
         now_ms: u64,
     ) -> (String, AuthSessionInfo) {
-        let raw_token = generate_high_entropy_token(32);
+        let (raw_token, idle_ttl_ms, abs_ttl_ms) = match kind {
+            SessionKind::WebCookie => (
+                generate_high_entropy_token(32),
+                self.idle_ttl_ms,
+                self.abs_ttl_ms,
+            ),
+            SessionKind::NativeBearer => (
+                format!("{NATIVE_BEARER_PREFIX}{}", generate_high_entropy_token(32)),
+                self.native_idle_ttl_ms(),
+                self.native_abs_ttl_ms(),
+            ),
+        };
         let sid_hash = SessionIdHash::from_raw_token(&raw_token);
-        let idle_exp_ms = now_ms.saturating_add(self.idle_ttl_ms);
-        let abs_exp_ms = now_ms.saturating_add(self.abs_ttl_ms);
+        let idle_exp_ms = now_ms.saturating_add(idle_ttl_ms);
+        let abs_exp_ms = now_ms.saturating_add(abs_ttl_ms);
         let session = AuthSession {
+            kind,
             device_id: device.device_id.clone(),
             bound_tailscale_node_id: device.bound_tailscale_node_id.clone(),
+            idle_ttl_ms,
             idle_exp_ms,
             abs_exp_ms,
         };
@@ -1111,7 +1714,9 @@ impl UnifiedAuthRegistry {
 
 fn revoke_device_locked(guard: &mut RegistryState, device_id: &str) -> usize {
     if let Some(removed) = guard.devices.remove(device_id) {
-        guard.cred_to_device.remove(&removed.cred_id);
+        if !removed.cred_id.is_empty() {
+            guard.cred_to_device.remove(&removed.cred_id);
+        }
     }
     guard.sessions.retain(|_, s| s.device_id != device_id);
     guard.ws_tickets.retain(|_, t| t.device_id != device_id);
@@ -1444,5 +2049,153 @@ allowed_workspaces = ["ws-a", "ws-b"]
             reg.authorize_workspace_at(session.sid_hash, &session.device_id, "ws-a", WorkspacePerm::Write, 3_000),
             Err(AuthzError::ForbiddenRole { .. })
         ));
+    }
+
+    #[test]
+    fn physical_isolation_between_webauthn_and_native_devices_sessions_and_tickets() {
+        let dir = tempdir().unwrap();
+        let devices_path = dir.path().join("devices.json");
+        let reg = UnifiedAuthRegistry::load_or_create(test_catalog(), devices_path.clone(), 60, 120)
+            .unwrap();
+        reg.configure_native_ttls(30, 90);
+
+        // 1. WebAuthn pairing window rejects native verification
+        let web_pair = reg
+            .start_pairing_for_kind_at(
+                PairingRequest {
+                    label: "WebBrowser".into(),
+                    allowed_workspaces: vec!["ws-a".into()],
+                    perms: vec![WorkspacePerm::View, WorkspacePerm::Write],
+                    replace_device_id: None,
+                },
+                DeviceAuthKind::WebAuthn,
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(
+            reg.verify_pairing_code_for_kind_at(
+                &web_pair.pairing_code,
+                DeviceAuthKind::NativeKey,
+                1_100
+            ),
+            Err(AuthzError::AuthKindMismatch)
+        );
+        let (web_sid, web_sess) = reg
+            .complete_pairing_at(
+                &web_pair.pairing_id,
+                DeviceRegistration {
+                    cred_id: vec![1, 2, 3],
+                    public_key: WebAuthnPublicKey::EdDsa { pubkey: [1u8; 32] },
+                    sign_count: 1,
+                    bound_tailscale_node_id: "node-shared".into(),
+                },
+                1_200,
+            )
+            .unwrap();
+
+        // 2. Native pairing window rejects web verification
+        let nat_pair = reg
+            .start_pairing_for_kind_at(
+                PairingRequest {
+                    label: "NativeCLI".into(),
+                    allowed_workspaces: vec!["ws-a".into()],
+                    perms: vec![WorkspacePerm::View, WorkspacePerm::Write],
+                    replace_device_id: None,
+                },
+                DeviceAuthKind::NativeKey,
+                2_000,
+            )
+            .unwrap();
+        assert_eq!(
+            reg.verify_pairing_code_at(&nat_pair.pairing_code, 2_100),
+            Err(AuthzError::AuthKindMismatch)
+        );
+        let (nat_tok, nat_sess) = reg
+            .complete_native_pairing_at(
+                &nat_pair.pairing_id,
+                NativeDeviceRegistration {
+                    public_key: WebAuthnPublicKey::EdDsa { pubkey: [2u8; 32] },
+                    keystore_backend: "encrypted-file-vault".into(),
+                    sign_count: 1,
+                    bound_tailscale_node_id: "node-shared".into(),
+                },
+                2_200,
+            )
+            .unwrap();
+        assert!(nat_tok.starts_with(NATIVE_BEARER_PREFIX));
+        assert_eq!(nat_sess.expires_at_unix_ms, 2_200 + 30_000);
+
+        // 3. Cross-surface token & ticket confusion MUST fail 100%
+        assert_eq!(
+            reg.validate_session_cookie_at(&nat_tok, "node-shared", 2_300),
+            Err(AuthzError::Unauthenticated)
+        );
+        assert_eq!(
+            reg.validate_native_bearer_at(&web_sid, "node-shared", 2_300),
+            Err(AuthzError::Unauthenticated)
+        );
+        assert!(reg.find_native_device(&web_sess.device_id).is_none());
+        assert!(reg.find_native_device(&nat_sess.device_id).is_some());
+        assert_eq!(reg.credentials_for_node("node-shared").len(), 1);
+
+        let web_ticket = reg.issue_ws_ticket_at(&web_sid, "node-shared", 2_400).unwrap();
+        let nat_ticket = reg
+            .issue_native_ws_ticket_at(&nat_tok, "node-shared", 2_400)
+            .unwrap();
+        // Cross-consuming tickets fails AND burns the ticket
+        assert_eq!(
+            reg.consume_native_ws_ticket_and_register_at(
+                &nat_tok,
+                &web_ticket.ws_ticket,
+                "node-shared",
+                2_500
+            )
+            .unwrap_err(),
+            AuthzError::InvalidWsTicket
+        );
+        assert_eq!(
+            reg.consume_ws_ticket_and_register_at(
+                &web_sid,
+                &nat_ticket.ws_ticket,
+                "node-shared",
+                2_500
+            )
+            .unwrap_err(),
+            AuthzError::InvalidWsTicket
+        );
+
+        // 4. Native monotonic sign_count rollback rejected; strictly higher succeeds
+        assert_eq!(
+            reg.complete_native_login_at(&nat_sess.device_id, "node-shared", 1, 3_000),
+            Err(AuthzError::SignCountRollback)
+        );
+        let (nat_tok2, _) = reg
+            .complete_native_login_at(&nat_sess.device_id, "node-shared", 2, 3_100)
+            .unwrap();
+        let nat_ticket2 = reg
+            .issue_native_ws_ticket_at(&nat_tok2, "node-shared", 3_200)
+            .unwrap();
+        let mut conn = reg
+            .consume_native_ws_ticket_and_register_at(
+                &nat_tok2,
+                &nat_ticket2.ws_ticket,
+                "node-shared",
+                3_300,
+            )
+            .unwrap();
+
+        // 5. Persistence round-trip preserves auth_kind and keystore_backend
+        let reloaded =
+            UnifiedAuthRegistry::load_or_create(test_catalog(), devices_path, 60, 120).unwrap();
+        assert_eq!(reloaded.list_devices().len(), 2);
+        assert!(reloaded.find_native_device(&nat_sess.device_id).is_some());
+        assert_eq!(reloaded.credentials_for_node("node-shared").len(), 1);
+
+        // 6. Revoking native device kicks active native WS immediately
+        assert_eq!(reg.revoke_device(&nat_sess.device_id).unwrap(), 1);
+        assert_eq!(
+            conn.control_rx.try_recv().unwrap(),
+            ConnectionControlEvent::DeviceRevoked
+        );
     }
 }

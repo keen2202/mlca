@@ -51,7 +51,7 @@ flowchart TB
 
 1. **统一 Tailnet 可信 HTTPS 网页端**：手机与电脑通过 Tailnet 访问宿主机内置的同一套轻量网页，结合可信 HTTPS 证书与浏览器标准 **WebAuthn** 完成站点身份绑定与设备认证。
 2. **无公信 TLS 证书绝不开放网页端**：若宿主机未配置浏览器原生信任的 HTTPS 证书（如 `tailscale cert` 签发的 Let's Encrypt 证书或已装入系统根证书库的私有 CA 证书），守护进程**直接拒绝启动网页与 WebSocket 服务**，不提供自签名证书回退，不引导用户跳过浏览器安全警告。
-3. **原生客户端后置独立验收**：独立原生客户端归入阶段三，单独设计平台密钥库鉴权并独立验收，不与首版网页端混用前提假设。
+3. **原生客户端独立鉴权与多节点架构（阶段三独立路线）**：独立原生客户端（`modules-staged/native-app/`，`mlca-native` 与跨平台 Rust SDK / C-ABI FFI）归入阶段三，受默认关闭的 `extensions.native_app_client = false` 开关门控；启用后通过独立 `/v1/native/*` 路径采用平台密钥库（Windows DPAPI / macOS Keychain / Linux Secret Service 或 AES-256-GCM 加密本地保险库 / 外部硬件签名器）域分离 PoP 鉴权，支持多 Tailnet 宿主并行视图与跨端（PWA ↔ 原生客户端）单写者接力，不与首版网页端 Cookie/WebAuthn 混用前提假设。
 
 ---
 

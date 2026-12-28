@@ -112,8 +112,12 @@ sequenceDiagram
 4. **首版真实浏览器正负面验收门槛**：
    - 必须在真实的 **iOS Safari**、**Android Chrome** 与 **桌面主流浏览器** 上同时跑通正向配对登录与三类负面测试：**① 重放已用过的 `ws_ticket` 或携带已注销/过期的旧 Cookie 均无法升级 WebSocket；② 已打开的活跃 WebSocket 在票据到期瞬间被服务端准时主动断开；③ 并发发起握手期间执行设备撤销，所有已打开与半途连接全部被阻断**。
 
-### 3.4 未来原生客户端 App 鉴权（阶段三独立设计、独立验收）
-阶段三引入独立原生客户端时，单独按各平台原生安全密钥库（如 `P-256` 硬件密钥或系统原生 Passkey API）设计客户端认证与短期令牌续期流程，不与上述浏览器 Cookie + `ws_ticket` 机制混用假设，独立完成正负面安全验收。
+### 3.4 阶段三独立原生客户端 App 鉴权（独立设计、独立验收）
+阶段三独立原生客户端（`modules-staged/native-app/`）默认关闭（`extensions.native_app_client = false` 时 0 路由挂载、0 状态分配，`/v1/native/*` 一律返回 `404`；本机 `mlca pair --native` 亦明确拒绝）。启用后与浏览器 WebAuthn/Cookie 面实施四重物理隔离：
+1. **浏览器头防火墙**：所有 `/v1/native/*` 路由均处于 Layer 0 `tailscaled WhoIs` + 可信 TLS 保护之下，强制要求 `X-MLCA-Native-Client: mlca-native/1`，并**无条件拒绝携带 `Origin` 或 `Cookie` 请求头的任何请求（`403 Forbidden`）**，且永不下发 `Set-Cookie`。
+2. **凭据与会话类型物理分离**：`devices.json` 与内存注册表将设备明确区分为 `DeviceAuthKind::WebAuthn` 与 `DeviceAuthKind::NativeKey`，将活跃会话与 15 秒单次升级票据明确区分为 `SessionKind::WebCookie` 与 `SessionKind::NativeBearer`；`mlca pair` 与 `mlca pair --native` 配对码、Cookie 与 `Authorization: Bearer mlca_nat_*` 令牌、`ws_ticket` 均 100% 不可跨面混用。
+3. **每宿主独立密钥对与域分离 PoP 抄本**：客户端为每个配对的 Tailnet 宿主在平台安全密钥库（Windows DPAPI、macOS Keychain `security -i` stdin 管道、Linux Secret Service 或 `ring` AES-256-GCM + PBKDF2-HMAC-SHA256 60 万轮加密保险库，及面向未来 iOS Secure Enclave / Android StrongBox 的 `ExternalHardwareSigner` / C-ABI 边界）内生成独立 `ES256`（P-256 默认）或 `EdDSA`（Ed25519）密钥对，分别对绑定 `(ceremony, tailnet_fqdn:port, stable_node_id, challenge_id, challenge, sign_count)` 的 `pair` / `login` / `renew` 抄本签名，强制单调递增 `sign_count` 防回滚与单次销毁防重放。
+4. **一致的业务权限与即时撤销/硬到期语义**：原生客户端升级 `GET /v1/native/ws`（携带 `Authorization: Bearer` + `X-MLCA-Native-Ws-Ticket` + `Sec-WebSocket-Protocol: mlca.v1`）后进入统一的 `ActiveConnectionRegistry` 与工作区 `view`/`write`/`manage` 裁决，支持 `auth.expiring_soon` 密钥库无感续期（`/v1/native/auth/renew/*`）、硬到期主动踢断（`Close(4403)`）、按设备即时撤销（`Close(4401)` 且零并发漏网连接）以及客户端零终端正文落盘。
 
 ---
 

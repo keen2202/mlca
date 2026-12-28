@@ -1,4 +1,6 @@
-use mlca_authz::{PairingCodeInfo, PairingRequest, TrustedDeviceView, UnifiedAuthRegistry};
+use mlca_authz::{
+    DeviceAuthKind, PairingCodeInfo, PairingRequest, TrustedDeviceView, UnifiedAuthRegistry,
+};
 use mlca_protocol::{
     DesktopWindowInfo, MlcaConfig, SessionSummary, WindowGrantSummary, WorkspacePerm,
 };
@@ -22,6 +24,8 @@ pub enum AdminRequest {
         workspaces: Vec<String>,
         perms: Vec<WorkspacePerm>,
         replace_device_id: Option<String>,
+        #[serde(default)]
+        auth_kind: DeviceAuthKind,
     },
     DevicesList,
     DevicesUpdate {
@@ -153,21 +157,42 @@ async fn handle_admin_request(
             workspaces,
             perms,
             replace_device_id,
-        } => match registry.start_pairing(PairingRequest {
-            label,
-            allowed_workspaces: workspaces,
-            perms,
-            replace_device_id,
-        }) {
-            Ok(info) => {
-                let origin = config.network.expected_origin();
-                let pair_url = format!("{origin}/?pair={}", info.pairing_code);
-                AdminResponse::Paired { info, pair_url }
+            auth_kind,
+        } => {
+            if auth_kind == DeviceAuthKind::NativeKey && !config.extensions.native_app_client {
+                return AdminResponse::Error {
+                    message: "extensions.native_app_client is disabled in config.toml; enable it before pairing native clients".into(),
+                };
             }
-            Err(err) => AdminResponse::Error {
-                message: err.to_string(),
-            },
-        },
+            match registry.start_pairing_for_kind(
+                PairingRequest {
+                    label,
+                    allowed_workspaces: workspaces,
+                    perms,
+                    replace_device_id,
+                },
+                auth_kind,
+            ) {
+                Ok(info) => {
+                    let pair_url = match auth_kind {
+                        DeviceAuthKind::WebAuthn => {
+                            let origin = config.network.expected_origin();
+                            format!("{origin}/?pair={}", info.pairing_code)
+                        }
+                        DeviceAuthKind::NativeKey => format!(
+                            "mlca-native://{}:{}?code={}",
+                            config.network.tailnet_fqdn,
+                            config.network.listen_port,
+                            info.pairing_code
+                        ),
+                    };
+                    AdminResponse::Paired { info, pair_url }
+                }
+                Err(err) => AdminResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
         AdminRequest::DevicesList => AdminResponse::Devices {
             devices: registry.list_devices(),
         },

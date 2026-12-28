@@ -1,6 +1,6 @@
 # 06 - 渐进式路线图、推荐目录结构与预登记配置规范
 
-本文档按照**“先跑通最小高可信闭环（一个宿主 × 一个 CLI），再逐项实测扩平台与工具覆盖，最后对高阶模块分设独立验收门槛”**的工程节奏，定义 MLCA 的研发路线图（当前阶段一、阶段二核心 Crates 与 PWA 客户端，以及阶段三 Gate 1/2/3 模块——含真实 Win32/X11 单窗口后端、PWA 单窗口预览与沙箱插件视图、Linux Landlock+Seccomp 与 Windows AppContainer 沙箱宿主——均已编码就绪并通过自动化端到端验收；所有阶段三扩展出厂默认保持冷态零开销关闭，正处于各平台与 CLI 真机 Tailnet 实测签收阶段）、工程目录结构以及宿主机预登记配置文件标准。
+本文档按照**“先跑通最小高可信闭环（一个宿主 × 一个 CLI），再逐项实测扩平台与工具覆盖，最后对高阶模块分设独立验收门槛”**的工程节奏，定义 MLCA 的研发路线图（当前阶段一、阶段二核心 Crates 与 PWA 客户端，以及阶段三全套扩展模块——Gate 1 只读日志适配器与纯状态通知、Gate 2 DSH 独立 Origin 转发与真实 Win32/X11 单窗口后端、Gate 3 Linux Landlock+Seccomp 与 Windows AppContainer 沙箱插件宿主、以及独立密钥库鉴权的跨平台多节点原生客户端 `modules-staged/native-app`——均已编码就绪并通过自动化端到端验收；所有阶段三扩展出厂默认保持冷态零开销关闭，正处于各平台与 CLI 真机 Tailnet 实测签收阶段）、工程目录结构以及宿主机预登记配置文件标准。
 
 ---
 
@@ -91,7 +91,7 @@ mlca/
     ├── bridge-dsh-web/               # [Gate 2A 已实现] 独立 HTTPS 端口 Origin、剥离 MLCA Cookie、保留 DSH 上游鉴权的 HTTP/WS 转发桥
     ├── stream-single-window/         # [Gate 2B 已实现] Win32/X11 真实单窗口 PNG 捕获与防遮挡校验点击、macOS 预留、`mlca window list / grant --interactive`
     ├── plugin-sandbox/               # [Gate 3 已实现] Linux Landlock+Seccomp / Win 0 能力 AppContainer+JobObject / macOS Seatbelt 预留 + plugin.toml SHA-256 双检宿主
-    └── native-app/                   # [独立路线·待建] 独立鉴权设计的跨端原生客户端工程
+    └── native-app/                   # [独立路线 已实现] 独立 `/v1/native/*` 密钥库 PoP 鉴权、多节点管理、Raw-TTY 终端接力与 C-ABI FFI 跨端原生客户端 (`mlca-native`)
 ```
 
 ---
@@ -149,12 +149,19 @@ allowed_workspaces = ["mlca-main"]
 
 [extensions]
 # 所有进阶模块出厂一律默认关闭 (enabled = false 时 0 线程 / 0 内存 / 0 监听开销)
-# Gate 1 / Gate 2 / Gate 3 均可按独立验收门槛按需启用；其中 Gate 3 启动期强制校验当前平台 OS 内核沙箱可用
+# Gate 1 / Gate 2 / Gate 3 与独立原生客户端均可按独立验收门槛按需启用；其中 Gate 3 启动期强制校验当前平台 OS 内核沙箱可用
 readonly_transcript_adapter  = false
 status_only_notification     = false
 dsh_official_web_forward     = false
 single_window_preview        = false
 external_third_party_plugins = false
+native_app_client            = false
+
+# 可选：当 extensions.native_app_client = true 时可收紧原生客户端短期令牌超时与 PoP 挑战有效期
+# [native_client]
+# token_idle_ttl_secs = 3600
+# token_abs_ttl_secs  = 21600
+# challenge_ttl_secs  = 60
 
 # 可选：当 extensions.status_only_notification = true 时必填严格 https:// 推送端点 (仅外发抽象状态，零路径/零正文)
 # [notification]

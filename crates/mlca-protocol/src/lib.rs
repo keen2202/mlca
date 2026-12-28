@@ -5,14 +5,15 @@
 
 pub mod config;
 pub mod frame;
+pub mod native_auth;
 pub mod rpc;
 
 pub use config::{
     ConfigError, DshWebBridgeConfig, ExtensionsConfig, ExternalPluginConfig, HygieneConfig,
-    MlcaConfig, NetworkConfig, NotificationConfig, PrivacyConfig, SecurityConfig,
-    SingleWindowPreviewConfig, ToolConfig, ToolFamily, TranscriptAdapterConfig, WorkspaceConfig,
-    WorkspaceKind, WorkspacePerm, DEFAULT_TRANSCRIPT_MAX_READ_BYTES,
-    DEFAULT_WINDOW_MAX_FRAME_BYTES,
+    MlcaConfig, NativeClientConfig, NetworkConfig, NotificationConfig, PrivacyConfig,
+    SecurityConfig, SingleWindowPreviewConfig, ToolConfig, ToolFamily, TranscriptAdapterConfig,
+    WorkspaceConfig, WorkspaceKind, WorkspacePerm, DEFAULT_NATIVE_CHALLENGE_TTL_SECS,
+    DEFAULT_TRANSCRIPT_MAX_READ_BYTES, DEFAULT_WINDOW_MAX_FRAME_BYTES,
 };
 pub use frame::{
     FrameError, FrameType, InputAckStatus, InputMode, PluginReadonlyFlags, SnapshotFlags,
@@ -20,6 +21,15 @@ pub use frame::{
     MAX_CONTROL_RPC_PAYLOAD_BYTES, MAX_DISPLAY_PAYLOAD_BYTES, MAX_PLUGIN_READONLY_PAYLOAD_BYTES,
     MAX_STDIN_PAYLOAD_BYTES, PLUGIN_READONLY_HEADER_LEN, PTY_STDIN_HEADER_LEN,
     PTY_STDOUT_HEADER_LEN, SCREEN_SNAPSHOT_HEADER_LEN,
+};
+pub use native_auth::{
+    build_native_login_transcript, build_native_pair_transcript, build_native_renew_transcript,
+    format_server_authority, DecodedNativePublicKey, NativeAuthSessionResponse,
+    NativeAuthStatusResponse, NativeKeyAlgorithm, NativeKeyWireError, NativeLoginBeginRequest,
+    NativeLoginBeginResponse, NativeLoginFinishRequest, NativePairBeginRequest,
+    NativePairBeginResponse, NativePairFinishRequest, NativePublicKeyWire,
+    NativeRenewBeginResponse, NativeRenewFinishRequest, NativeRenewFinishResponse,
+    NativeWsTicketResponse, NATIVE_POP_DOMAIN,
 };
 pub use rpc::{
     AttentionHint, AuthExpiringSoonParams, AuthSessionUpdatedParams, CatalogListResult,
@@ -49,6 +59,16 @@ pub const SESSION_COOKIE_NAME: &str = "__Host-mlca_sid";
 /// Required CSRF defense header for all mutating HTTP POST endpoints.
 pub const CSRF_HEADER_NAME: &str = "x-mlca-csrf";
 pub const CSRF_HEADER_VALUE: &str = "1";
+
+/// Required protocol-firewall header for independent Stage 3 native client endpoints (`/v1/native/*`).
+pub const NATIVE_CLIENT_HEADER_NAME: &str = "x-mlca-native-client";
+pub const NATIVE_CLIENT_HEADER_VALUE: &str = "mlca-native/1";
+
+/// Dedicated header carrying the 15s single-use native WebSocket upgrade ticket (`GET /v1/native/ws`).
+pub const NATIVE_WS_TICKET_HEADER_NAME: &str = "x-mlca-native-ws-ticket";
+
+/// Prefix distinguishing memory-only native bearer session tokens from browser `__Host-mlca_sid` cookies.
+pub const NATIVE_BEARER_PREFIX: &str = "mlca_nat_";
 
 /// Standard MLCA WebSocket close codes (`docs/03 §2.1`).
 pub const WS_CLOSE_DEVICE_REVOKED: u16 = 4401;

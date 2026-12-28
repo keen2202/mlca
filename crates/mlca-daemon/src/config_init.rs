@@ -101,10 +101,12 @@ allowed_workspaces = ["main"]
 
 [extensions]
 # Stage 3 modules remain disabled by default until individually verified.
-readonly_transcript_adapter = false
-status_only_notification    = false
-dsh_official_web_forward    = false
-single_window_preview       = false
+readonly_transcript_adapter  = false
+status_only_notification     = false
+dsh_official_web_forward     = false
+single_window_preview        = false
+external_third_party_plugins = false
+native_app_client            = false
 "#,
         listen_port = opts.listen_port,
         fqdn = escape_toml(&opts.fqdn),

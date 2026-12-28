@@ -6,6 +6,7 @@
 //! strict Bootstrap vs Business HTTP surface isolation, and atomic WebSocket ticket upgrade.
 
 pub mod http;
+pub mod native_auth;
 pub mod tailscale;
 pub mod tls;
 pub mod webauthn;
@@ -13,6 +14,9 @@ pub mod webauthn;
 pub use http::{
     build_router, AuthWebState, PluginViewError, PluginViewProvider, StaticAsset, StaticAssetStore,
     WsUpgradeHandler,
+};
+pub use native_auth::{
+    NativeAuthError, NativeAuthService, VerifiedNativeAssertion, VerifiedNativePair,
 };
 pub use tailscale::{
     enumerate_tailscale_bind_addrs, is_tailscale_ip, LocalTailscaledClient, TailscaleClient,

@@ -509,6 +509,19 @@ pub async fn run_doctor_with_config_path(
         });
     }
 
+    if config.extensions.native_app_client {
+        checks.push(DoctorCheck {
+            name: "extension.native_app_client".into(),
+            status: CheckStatus::Pass,
+            detail: format!(
+                "hermetic /v1/native/* keystore authn enabled (idle_ttl={}s, abs_ttl={}s, challenge_ttl={}s; Origin/Cookie rejected)",
+                config.effective_native_idle_ttl_secs(),
+                config.effective_native_abs_ttl_secs(),
+                config.native_client.challenge_ttl_secs
+            ),
+        });
+    }
+
     DoctorReport::from_checks(checks)
 }
 

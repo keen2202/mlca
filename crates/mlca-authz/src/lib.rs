@@ -11,7 +11,7 @@ pub mod registry;
 pub use catalog::{Catalog, CatalogError, ResolvedLaunchSpec};
 pub use registry::{
     now_unix_ms, ActiveConnectionGuard, AuthSessionInfo, AuthzError, ConnectionControlEvent,
-    ConnectionId, DeviceRegistration, EffectiveAuthz, PairingCodeInfo, PairingRequest,
-    RegistryState, SessionIdHash, TrustedDevice, TrustedDeviceView, UnifiedAuthRegistry,
-    WebAuthnPublicKey, WsTicketIssued,
+    ConnectionId, DeviceAuthKind, DeviceRegistration, EffectiveAuthz, NativeDeviceRegistration,
+    PairingCodeInfo, PairingRequest, RegistryState, SessionIdHash, SessionKind, TrustedDevice,
+    TrustedDeviceView, UnifiedAuthRegistry, WebAuthnPublicKey, WsTicketIssued,
 };

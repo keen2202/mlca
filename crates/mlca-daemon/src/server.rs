@@ -7,8 +7,8 @@ use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use mlca_adapter_readonly_transcript::ReadonlyTranscriptAdapter;
 use mlca_authn_web::{
     build_router, enumerate_tailscale_bind_addrs, load_default_root_store, AuthWebState,
-    HotReloadCertResolver, PluginViewError, PluginViewProvider, StaticAssetStore, TailscaleClient,
-    WebAuthnService,
+    HotReloadCertResolver, NativeAuthService, PluginViewError, PluginViewProvider,
+    StaticAssetStore, TailscaleClient, WebAuthnService,
 };
 use mlca_authz::{Catalog, UnifiedAuthRegistry};
 use mlca_bridge_dsh_web::DshWebBridge;
@@ -16,7 +16,7 @@ use mlca_notify_status_only::{AbstractStatus, StatusNotifierHandle};
 use mlca_plugin_sandbox::{
     ExternalPluginHost, PluginHostError, PLUGIN_VIEW_HTTP_CSP,
 };
-use mlca_protocol::MlcaConfig;
+use mlca_protocol::{format_server_authority, MlcaConfig};
 use mlca_pty::{PtyDriver, SessionEvent, SessionManager, WslProbeRunner};
 use mlca_stream_single_window::{
     default_native_window_backend, SingleWindowController, WindowBackend,
@@ -84,6 +84,7 @@ pub struct DaemonRuntime {
     pub window_controller: Option<Arc<SingleWindowController>>,
     pub dsh_bridge: Option<Arc<DshWebBridge>>,
     pub plugin_host: Option<Arc<ExternalPluginHost>>,
+    pub native_auth: Option<Arc<NativeAuthService>>,
 }
 
 impl DaemonRuntime {
@@ -316,6 +317,22 @@ impl DaemonRuntime {
             None
         };
 
+        // Stage 3 Independent Native Client Authn (`docs/02 §3.4`):
+        // Cold zero-overhead when disabled (`false`); when enabled, configures tighter native TTLs
+        // and mounts hermetic `/v1/native/*` routes.
+        let native_auth = if config.extensions.native_app_client {
+            registry.configure_native_ttls(
+                config.effective_native_idle_ttl_secs(),
+                config.effective_native_abs_ttl_secs(),
+            );
+            Some(Arc::new(NativeAuthService::new(
+                format_server_authority(&config.network.tailnet_fqdn, config.network.listen_port),
+                config.native_client.challenge_ttl_secs,
+            )))
+        } else {
+            None
+        };
+
         let webauthn = Arc::new(WebAuthnService::new(
             config.network.tailnet_fqdn.clone(),
             config.network.expected_origin(),
@@ -338,6 +355,7 @@ impl DaemonRuntime {
             assets: Arc::new(assets),
             ws_handler,
             plugin_views,
+            native_auth: native_auth.clone(),
         });
         let router = build_router(auth_web_state);
 
@@ -353,6 +371,7 @@ impl DaemonRuntime {
             window_controller,
             dsh_bridge,
             plugin_host,
+            native_auth,
         })
     }
 

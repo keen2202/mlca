@@ -7,7 +7,11 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use mlca_authz::{ActiveConnectionGuard, AuthzError, UnifiedAuthRegistry};
 use mlca_protocol::{
-    MlcaConfig, CSRF_HEADER_NAME, CSRF_HEADER_VALUE, SESSION_COOKIE_NAME, WS_SUBPROTOCOL,
+    MlcaConfig, NativeAuthSessionResponse, NativeAuthStatusResponse, NativeLoginBeginRequest,
+    NativeLoginFinishRequest, NativePairBeginRequest, NativePairFinishRequest,
+    NativeRenewFinishRequest, NativeRenewFinishResponse, NativeWsTicketResponse, CSRF_HEADER_NAME,
+    CSRF_HEADER_VALUE, NATIVE_CLIENT_HEADER_NAME, NATIVE_CLIENT_HEADER_VALUE,
+    NATIVE_WS_TICKET_HEADER_NAME, SESSION_COOKIE_NAME, WS_SUBPROTOCOL,
     WS_TICKET_SUBPROTOCOL_PREFIX,
 };
 use serde::{Deserialize, Serialize};
@@ -19,6 +23,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tracing::warn;
 
+use crate::native_auth::NativeAuthService;
 use crate::tailscale::{TailscaleClient, WhoIsIdentity};
 use crate::webauthn::{
     AuthenticationFinishPayload, RegistrationFinishPayload, WebAuthnService,
@@ -145,6 +150,8 @@ pub struct AuthWebState {
     pub ws_handler: Arc<dyn WsUpgradeHandler>,
     /// `None` when `extensions.external_third_party_plugins = false` (cold zero-overhead default).
     pub plugin_views: Option<Arc<dyn PluginViewProvider>>,
+    /// `None` when `extensions.native_app_client = false` (cold zero-overhead default).
+    pub native_auth: Option<Arc<NativeAuthService>>,
 }
 
 const HOST_USER_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -168,7 +175,8 @@ pub fn build_router(state: Arc<AuthWebState>) -> Router {
         auth: Arc::clone(&state),
         host_user_cache: Arc::new(RwLock::new(None)),
     };
-    let app = Router::new()
+    let native_enabled = state.native_auth.is_some();
+    let mut app = Router::new()
         // === Surface A: Bootstrap & Auth Surface (`docs/02 §3.1`) ===
         .route("/", get(serve_index))
         .route("/index.html", get(serve_index))
@@ -184,13 +192,28 @@ pub fn build_router(state: Arc<AuthWebState>) -> Router {
         // === Surface B: Authorized Business Surface (`docs/02 §3.1`) ===
         .route("/v1/auth/ws-ticket", post(issue_ws_ticket))
         .route("/v1/ws", get(ws_upgrade))
-        .route("/v1/plugins/:plugin_id/view", get(serve_plugin_view))
-        .with_state(state)
-        .layer(middleware::from_fn_with_state(
-            layer0,
-            layer0_whois_and_headers_middleware,
-        ));
-    app
+        .route("/v1/plugins/:plugin_id/view", get(serve_plugin_view));
+
+    // === Stage 3 Independent Native Client Surface (`/v1/native/*`, `docs/02 §3.4`) ===
+    // Strictly omitted when `extensions.native_app_client = false` (zero cold overhead).
+    if native_enabled {
+        app = app
+            .route("/v1/native/auth/status", get(native_auth_status))
+            .route("/v1/native/auth/pair/begin", post(native_pair_begin))
+            .route("/v1/native/auth/pair/finish", post(native_pair_finish))
+            .route("/v1/native/auth/login/begin", post(native_login_begin))
+            .route("/v1/native/auth/login/finish", post(native_login_finish))
+            .route("/v1/native/auth/renew/begin", post(native_renew_begin))
+            .route("/v1/native/auth/renew/finish", post(native_renew_finish))
+            .route("/v1/native/auth/logout", post(native_logout))
+            .route("/v1/native/auth/ws-ticket", post(native_issue_ws_ticket))
+            .route("/v1/native/ws", get(native_ws_upgrade));
+    }
+
+    app.with_state(state).layer(middleware::from_fn_with_state(
+        layer0,
+        layer0_whois_and_headers_middleware,
+    ))
 }
 
 fn identity_matches_host_user(identity: &WhoIsIdentity, user_id: &str, login_name: &str) -> bool {
@@ -287,12 +310,27 @@ async fn layer0_whois_and_headers_middleware(
         );
     }
 
-    // Enforce exact Origin + X-MLCA-CSRF: 1 on ALL POST routes (`docs/02 §3.1`).
-    if req.method() == Method::POST {
-        if let Err(resp) = verify_post_csrf_and_origin(
-            req.headers(),
-            &state.config.network.expected_origin(),
-        ) {
+    let path = req.uri().path();
+    let is_native_api = path == "/v1/native" || path.starts_with("/v1/native/");
+
+    if is_native_api {
+        // Cold zero-overhead default: disabled native surface returns 404 immediately after Layer 0 WhoIs.
+        if state.native_auth.is_none() {
+            return json_error_response(
+                StatusCode::NOT_FOUND,
+                "native_app_client extension is disabled",
+            );
+        }
+        // Hermetic Browser-vs-Native Firewall (`docs/02 §3.4`):
+        // Reject any browser `Origin` or `Cookie` header and require `X-MLCA-Native-Client`.
+        if let Err(resp) = verify_native_surface_firewall(req.headers()) {
+            return resp;
+        }
+    } else if req.method() == Method::POST {
+        // Enforce exact Origin + X-MLCA-CSRF: 1 on ALL browser POST routes (`docs/02 §3.1`).
+        if let Err(resp) =
+            verify_post_csrf_and_origin(req.headers(), &state.config.network.expected_origin())
+        {
             return resp;
         }
     }
@@ -333,6 +371,54 @@ fn verify_post_csrf_and_origin(headers: &HeaderMap, expected_origin: &str) -> Re
         ));
     }
     Ok(())
+}
+
+fn verify_native_surface_firewall(headers: &HeaderMap) -> Result<(), Response> {
+    if headers.contains_key(header::ORIGIN) {
+        return Err(json_error_response(
+            StatusCode::FORBIDDEN,
+            "browser Origin header is forbidden on /v1/native/* endpoints",
+        ));
+    }
+    if headers.contains_key(header::COOKIE) {
+        return Err(json_error_response(
+            StatusCode::FORBIDDEN,
+            "browser Cookie header is forbidden on /v1/native/* endpoints",
+        ));
+    }
+    let client_hdr = headers
+        .get(NATIVE_CLIENT_HEADER_NAME)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if client_hdr != NATIVE_CLIENT_HEADER_VALUE {
+        return Err(json_error_response(
+            StatusCode::FORBIDDEN,
+            "missing or invalid X-MLCA-Native-Client header",
+        ));
+    }
+    Ok(())
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
+    let val = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let tok = val.strip_prefix("Bearer ")?.trim();
+    if tok.is_empty() {
+        None
+    } else {
+        Some(tok.to_owned())
+    }
+}
+
+fn has_mlca_ws_subprotocol(headers: &HeaderMap) -> bool {
+    for value in headers.get_all(header::SEC_WEBSOCKET_PROTOCOL) {
+        let Ok(raw) = value.to_str() else { continue };
+        for token in raw.split(',') {
+            if token.trim() == WS_SUBPROTOCOL {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn apply_security_headers(headers: &mut HeaderMap, no_store: bool) {
@@ -514,6 +600,12 @@ async fn pair_begin(
         Ok(res) => res,
         Err(AuthzError::NoActivePairing | AuthzError::PairingExpired) => {
             return json_error_response(StatusCode::FORBIDDEN, "no active pairing window");
+        }
+        Err(AuthzError::AuthKindMismatch) => {
+            return json_error_response(
+                StatusCode::FORBIDDEN,
+                "active pairing window is for native clients; use `mlca pair` without --native for browsers",
+            );
         }
         Err(AuthzError::PairingLockedOut) => {
             return json_error_response(
@@ -906,6 +998,354 @@ fn extract_ws_ticket_from_subprotocols(headers: &HeaderMap) -> Option<String> {
     }
 }
 
+// === Stage 3 Independent Native Client Surface (`/v1/native/*`, `docs/02 §3.4`) ===
+
+async fn native_auth_status(
+    State(state): State<Arc<AuthWebState>>,
+    headers: HeaderMap,
+    axum::Extension(whois): axum::Extension<WhoIsIdentity>,
+) -> Response {
+    let Some(ref native_auth) = state.native_auth else {
+        return json_error_response(
+            StatusCode::NOT_FOUND,
+            "native_app_client extension is disabled",
+        );
+    };
+    if let Some(bearer) = extract_bearer_token(&headers) {
+        if let Ok(info) = state
+            .registry
+            .validate_native_bearer(&bearer, &whois.stable_node_id)
+        {
+            return Json(NativeAuthStatusResponse {
+                native_auth_enabled: true,
+                authenticated: true,
+                tailnet_fqdn: state.config.network.tailnet_fqdn.clone(),
+                server_authority: native_auth.server_authority().to_owned(),
+                device_id: Some(info.device_id),
+                label: Some(info.label),
+                session_expires_at_ms: Some(info.expires_at_unix_ms),
+            })
+            .into_response();
+        }
+    }
+    Json(NativeAuthStatusResponse {
+        native_auth_enabled: true,
+        authenticated: false,
+        tailnet_fqdn: state.config.network.tailnet_fqdn.clone(),
+        server_authority: native_auth.server_authority().to_owned(),
+        device_id: None,
+        label: None,
+        session_expires_at_ms: None,
+    })
+    .into_response()
+}
+
+async fn native_pair_begin(
+    State(state): State<Arc<AuthWebState>>,
+    axum::Extension(whois): axum::Extension<WhoIsIdentity>,
+    Json(body): Json<NativePairBeginRequest>,
+) -> Response {
+    let Some(ref native_auth) = state.native_auth else {
+        return json_error_response(
+            StatusCode::NOT_FOUND,
+            "native_app_client extension is disabled",
+        );
+    };
+    let (pairing_id, label) = match state.registry.verify_native_pairing_code(&body.pairing_code) {
+        Ok(res) => res,
+        Err(AuthzError::NoActivePairing | AuthzError::PairingExpired) => {
+            return json_error_response(StatusCode::FORBIDDEN, "no active native pairing window");
+        }
+        Err(AuthzError::AuthKindMismatch) => {
+            return json_error_response(
+                StatusCode::FORBIDDEN,
+                "active pairing window is for browser WebAuthn; run `mlca pair --native` on host",
+            );
+        }
+        Err(AuthzError::PairingLockedOut) => {
+            return json_error_response(
+                StatusCode::FORBIDDEN,
+                "pairing code invalidated after 3 failed attempts",
+            );
+        }
+        Err(_) => {
+            return json_error_response(StatusCode::UNAUTHORIZED, "invalid pairing code");
+        }
+    };
+
+    let resp = native_auth.begin_pair(pairing_id, label, whois.stable_node_id);
+    Json(resp).into_response()
+}
+
+async fn native_pair_finish(
+    State(state): State<Arc<AuthWebState>>,
+    axum::Extension(whois): axum::Extension<WhoIsIdentity>,
+    Json(body): Json<NativePairFinishRequest>,
+) -> Response {
+    let Some(ref native_auth) = state.native_auth else {
+        return json_error_response(
+            StatusCode::NOT_FOUND,
+            "native_app_client extension is disabled",
+        );
+    };
+    let verified = match native_auth.verify_pair(&body, &whois.stable_node_id) {
+        Ok(v) => v,
+        Err(err) => return json_error_response(StatusCode::UNAUTHORIZED, &err.to_string()),
+    };
+
+    let (access_token, info) = match state
+        .registry
+        .complete_native_pairing(&verified.pairing_id, verified.registration)
+    {
+        Ok(res) => res,
+        Err(err) => return json_error_response(StatusCode::FORBIDDEN, &err.to_string()),
+    };
+
+    Json(NativeAuthSessionResponse {
+        authenticated: true,
+        device_id: info.device_id,
+        label: info.label,
+        access_token,
+        session_expires_at_ms: info.expires_at_unix_ms,
+    })
+    .into_response()
+}
+
+async fn native_login_begin(
+    State(state): State<Arc<AuthWebState>>,
+    axum::Extension(whois): axum::Extension<WhoIsIdentity>,
+    Json(body): Json<NativeLoginBeginRequest>,
+) -> Response {
+    let Some(ref native_auth) = state.native_auth else {
+        return json_error_response(
+            StatusCode::NOT_FOUND,
+            "native_app_client extension is disabled",
+        );
+    };
+    let Some(device) = state.registry.find_native_device(&body.device_id) else {
+        return json_error_response(
+            StatusCode::UNAUTHORIZED,
+            "unknown or revoked native device",
+        );
+    };
+    match native_auth.begin_login(&device, whois.stable_node_id) {
+        Ok(resp) => Json(resp).into_response(),
+        Err(err) => json_error_response(StatusCode::FORBIDDEN, &err.to_string()),
+    }
+}
+
+async fn native_login_finish(
+    State(state): State<Arc<AuthWebState>>,
+    axum::Extension(whois): axum::Extension<WhoIsIdentity>,
+    Json(body): Json<NativeLoginFinishRequest>,
+) -> Response {
+    let Some(ref native_auth) = state.native_auth else {
+        return json_error_response(
+            StatusCode::NOT_FOUND,
+            "native_app_client extension is disabled",
+        );
+    };
+    let Some(device) = state.registry.find_native_device(&body.device_id) else {
+        return json_error_response(
+            StatusCode::UNAUTHORIZED,
+            "unknown or revoked native device",
+        );
+    };
+    let verified = match native_auth.verify_login(&body, &whois.stable_node_id, &device) {
+        Ok(v) => v,
+        Err(err) => return json_error_response(StatusCode::UNAUTHORIZED, &err.to_string()),
+    };
+    let (access_token, info) = match state.registry.complete_native_login(
+        &verified.device_id,
+        &whois.stable_node_id,
+        verified.sign_count,
+    ) {
+        Ok(res) => res,
+        Err(err) => return json_error_response(StatusCode::FORBIDDEN, &err.to_string()),
+    };
+    Json(NativeAuthSessionResponse {
+        authenticated: true,
+        device_id: info.device_id,
+        label: info.label,
+        access_token,
+        session_expires_at_ms: info.expires_at_unix_ms,
+    })
+    .into_response()
+}
+
+async fn native_renew_begin(
+    State(state): State<Arc<AuthWebState>>,
+    headers: HeaderMap,
+    axum::Extension(whois): axum::Extension<WhoIsIdentity>,
+) -> Response {
+    let Some(ref native_auth) = state.native_auth else {
+        return json_error_response(
+            StatusCode::NOT_FOUND,
+            "native_app_client extension is disabled",
+        );
+    };
+    let Some(bearer) = extract_bearer_token(&headers) else {
+        return json_error_response(StatusCode::UNAUTHORIZED, "missing Authorization Bearer token");
+    };
+    let session = match state
+        .registry
+        .validate_native_bearer(&bearer, &whois.stable_node_id)
+    {
+        Ok(s) => s,
+        Err(err) => return json_error_response(StatusCode::UNAUTHORIZED, &err.to_string()),
+    };
+    let Some(device) = state.registry.find_native_device(&session.device_id) else {
+        return json_error_response(StatusCode::UNAUTHORIZED, "native device revoked or missing");
+    };
+    match native_auth.begin_renew(&device, session.sid_hash, whois.stable_node_id) {
+        Ok(resp) => Json(resp).into_response(),
+        Err(err) => json_error_response(StatusCode::FORBIDDEN, &err.to_string()),
+    }
+}
+
+async fn native_renew_finish(
+    State(state): State<Arc<AuthWebState>>,
+    headers: HeaderMap,
+    axum::Extension(whois): axum::Extension<WhoIsIdentity>,
+    Json(body): Json<NativeRenewFinishRequest>,
+) -> Response {
+    let Some(ref native_auth) = state.native_auth else {
+        return json_error_response(
+            StatusCode::NOT_FOUND,
+            "native_app_client extension is disabled",
+        );
+    };
+    let Some(bearer) = extract_bearer_token(&headers) else {
+        return json_error_response(StatusCode::UNAUTHORIZED, "missing Authorization Bearer token");
+    };
+    let session = match state
+        .registry
+        .validate_native_bearer(&bearer, &whois.stable_node_id)
+    {
+        Ok(s) => s,
+        Err(err) => return json_error_response(StatusCode::UNAUTHORIZED, &err.to_string()),
+    };
+    let Some(device) = state.registry.find_native_device(&session.device_id) else {
+        return json_error_response(StatusCode::UNAUTHORIZED, "native device revoked or missing");
+    };
+    let verified = match native_auth.verify_renew(
+        &body,
+        &whois.stable_node_id,
+        session.sid_hash,
+        &device,
+    ) {
+        Ok(v) => v,
+        Err(err) => return json_error_response(StatusCode::UNAUTHORIZED, &err.to_string()),
+    };
+    match state.registry.renew_native_session(
+        &bearer,
+        &verified.device_id,
+        &whois.stable_node_id,
+        verified.sign_count,
+    ) {
+        Ok(updated) => Json(NativeRenewFinishResponse {
+            renewed: true,
+            device_id: updated.device_id,
+            session_expires_at_ms: updated.expires_at_unix_ms,
+        })
+        .into_response(),
+        Err(err) => json_error_response(StatusCode::UNAUTHORIZED, &err.to_string()),
+    }
+}
+
+async fn native_logout(
+    State(state): State<Arc<AuthWebState>>,
+    headers: HeaderMap,
+    axum::Extension(whois): axum::Extension<WhoIsIdentity>,
+) -> Response {
+    let Some(bearer) = extract_bearer_token(&headers) else {
+        return json_error_response(StatusCode::UNAUTHORIZED, "missing Authorization Bearer token");
+    };
+    let _ = state
+        .registry
+        .logout_native_session(&bearer, &whois.stable_node_id);
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+async fn native_issue_ws_ticket(
+    State(state): State<Arc<AuthWebState>>,
+    headers: HeaderMap,
+    axum::Extension(whois): axum::Extension<WhoIsIdentity>,
+) -> Response {
+    let Some(bearer) = extract_bearer_token(&headers) else {
+        return json_error_response(StatusCode::UNAUTHORIZED, "missing Authorization Bearer token");
+    };
+    match state
+        .registry
+        .issue_native_ws_ticket(&bearer, &whois.stable_node_id)
+    {
+        Ok(issued) => Json(NativeWsTicketResponse {
+            ws_ticket: issued.ws_ticket,
+            ttl_secs: issued.ttl_secs,
+        })
+        .into_response(),
+        Err(AuthzError::Unauthenticated | AuthzError::SessionExpired) => {
+            json_error_response(StatusCode::UNAUTHORIZED, "unauthenticated or session expired")
+        }
+        Err(err) => json_error_response(StatusCode::FORBIDDEN, &err.to_string()),
+    }
+}
+
+async fn native_ws_upgrade(
+    State(state): State<Arc<AuthWebState>>,
+    headers: HeaderMap,
+    axum::Extension(whois): axum::Extension<WhoIsIdentity>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if state.native_auth.is_none() {
+        return json_error_response(
+            StatusCode::NOT_FOUND,
+            "native_app_client extension is disabled",
+        );
+    }
+    let Some(bearer) = extract_bearer_token(&headers) else {
+        return json_error_response(StatusCode::UNAUTHORIZED, "missing Authorization Bearer token");
+    };
+    if !has_mlca_ws_subprotocol(&headers) {
+        return json_error_response(
+            StatusCode::UNAUTHORIZED,
+            "missing mlca.v1 in Sec-WebSocket-Protocol",
+        );
+    }
+    let Some(raw_ticket) = headers
+        .get(NATIVE_WS_TICKET_HEADER_NAME)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json_error_response(
+            StatusCode::UNAUTHORIZED,
+            "missing X-MLCA-Native-Ws-Ticket header",
+        );
+    };
+
+    let conn_guard = match state.registry.consume_native_ws_ticket_and_register(
+        &bearer,
+        raw_ticket,
+        &whois.stable_node_id,
+    ) {
+        Ok(guard) => guard,
+        Err(
+            AuthzError::Unauthenticated | AuthzError::SessionExpired | AuthzError::InvalidWsTicket,
+        ) => {
+            return json_error_response(
+                StatusCode::UNAUTHORIZED,
+                "invalid or expired native ticket/session",
+            );
+        }
+        Err(err) => return json_error_response(StatusCode::FORBIDDEN, &err.to_string()),
+    };
+
+    let handler = Arc::clone(&state.ws_handler);
+    ws.protocols([WS_SUBPROTOCOL])
+        .on_upgrade(move |socket| handler.handle_ws(conn_guard, socket))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -984,6 +1424,7 @@ allowed_workspaces = ["mlca-main"]
             assets: Arc::new(StaticAssetStore::new()),
             ws_handler: Arc::new(NoopWsHandler),
             plugin_views: None,
+            native_auth: None,
         });
         let router = build_router(Arc::clone(&state));
         (router, state, mock_ts, dir)

@@ -2,7 +2,7 @@
 
 use clap::{Parser, Subcommand, ValueEnum};
 use mlca_authn_web::{LocalTailscaledClient, StaticAssetStore};
-use mlca_authz::{Catalog, UnifiedAuthRegistry};
+use mlca_authz::{Catalog, DeviceAuthKind, UnifiedAuthRegistry};
 use mlca_daemon::admin_ipc::{resolve_data_dir, send_admin_request, AdminRequest, AdminResponse};
 use mlca_daemon::config_init::{
     render_starter_config, write_starter_config, StarterConfigOptions, StarterMode,
@@ -56,6 +56,9 @@ enum Commands {
         /// Atomically replace and revoke an existing device ID upon pairing completion
         #[arg(long)]
         replace: Option<String>,
+        /// Open a Stage 3 native client keystore pairing window instead of browser WebAuthn (requires extensions.native_app_client = true)
+        #[arg(long)]
+        native: bool,
     },
     /// Manage paired devices (list / update / revoke)
     Devices {
@@ -273,6 +276,7 @@ async fn main() {
             workspaces,
             perms,
             replace,
+            native,
         } => {
             let cfg_path = resolve_config_path(cli.config.as_deref());
             let config = load_config_or_exit(&cfg_path);
@@ -291,32 +295,67 @@ async fn main() {
                 workspaces: ws_list,
                 perms: perm_list,
                 replace_device_id: replace,
+                auth_kind: if native {
+                    DeviceAuthKind::NativeKey
+                } else {
+                    DeviceAuthKind::WebAuthn
+                },
             };
             match send_admin_request(&data_dir, &req).await {
                 Ok(AdminResponse::Paired { info, pair_url }) => {
-                    println!("=== MLCA One-Time Device Pairing (Valid 60s, Single-Use) ===");
-                    println!("Label      : {}", info.label);
-                    println!("Workspaces : {}", info.allowed_workspaces.join(", "));
-                    println!(
-                        "Perms      : {}",
-                        info.perms
-                            .iter()
-                            .map(|p| p.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    );
-                    println!("Code       : {}", info.pairing_code);
-                    println!("URL        : {pair_url}");
-                    println!();
-                    if let Ok(qr) = QrCode::new(pair_url.as_bytes()) {
-                        let rendered = qr
-                            .render::<unicode::Dense1x2>()
-                            .dark_color(unicode::Dense1x2::Light)
-                            .light_color(unicode::Dense1x2::Dark)
-                            .build();
-                        println!("{rendered}");
+                    if info.auth_kind == DeviceAuthKind::NativeKey {
+                        println!(
+                            "=== MLCA One-Time Native Client Pairing (Valid 60s, Single-Use) ==="
+                        );
+                        println!("Label      : {}", info.label);
+                        println!("Workspaces : {}", info.allowed_workspaces.join(", "));
+                        println!(
+                            "Perms      : {}",
+                            info.perms
+                                .iter()
+                                .map(|p| p.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                        println!(
+                            "Host       : {}:{}",
+                            config.network.tailnet_fqdn, config.network.listen_port
+                        );
+                        println!("Code       : {}", info.pairing_code);
+                        println!(
+                            "Command    : mlca-native pair --host {}:{} --code {}",
+                            config.network.tailnet_fqdn,
+                            config.network.listen_port,
+                            info.pairing_code
+                        );
+                        println!();
+                        println!("Note: Native pairing codes are rejected on browser WebAuthn routes.");
+                        println!("Note: Code expires in 60 seconds or after 3 incorrect attempts.");
+                    } else {
+                        println!("=== MLCA One-Time Device Pairing (Valid 60s, Single-Use) ===");
+                        println!("Label      : {}", info.label);
+                        println!("Workspaces : {}", info.allowed_workspaces.join(", "));
+                        println!(
+                            "Perms      : {}",
+                            info.perms
+                                .iter()
+                                .map(|p| p.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                        println!("Code       : {}", info.pairing_code);
+                        println!("URL        : {pair_url}");
+                        println!();
+                        if let Ok(qr) = QrCode::new(pair_url.as_bytes()) {
+                            let rendered = qr
+                                .render::<unicode::Dense1x2>()
+                                .dark_color(unicode::Dense1x2::Light)
+                                .light_color(unicode::Dense1x2::Dark)
+                                .build();
+                            println!("{rendered}");
+                        }
+                        println!("Note: Code expires in 60 seconds or after 3 incorrect attempts.");
                     }
-                    println!("Note: Code expires in 60 seconds or after 3 incorrect attempts.");
                 }
                 Ok(AdminResponse::Error { message }) => {
                     eprintln!("ERROR: {message}");
@@ -956,8 +995,8 @@ fn print_devices(devices: &[mlca_authz::TrustedDeviceView]) {
         return;
     }
     println!(
-        "{:<36}  {:<18}  {:<16}  {:<22}  {:<18}  ACTIVE",
-        "DEVICE_ID", "LABEL", "TAILSCALE_NODE", "WORKSPACES", "PERMS"
+        "{:<36}  {:<18}  {:<24}  {:<16}  {:<22}  {:<18}  ACTIVE",
+        "DEVICE_ID", "LABEL", "AUTH_KIND", "TAILSCALE_NODE", "WORKSPACES", "PERMS"
     );
     for d in devices {
         let perms = d
@@ -966,10 +1005,16 @@ fn print_devices(devices: &[mlca_authz::TrustedDeviceView]) {
             .map(|p| p.as_str())
             .collect::<Vec<_>>()
             .join(",");
+        let kind_str = match (&d.auth_kind, d.keystore_backend.as_deref()) {
+            (DeviceAuthKind::NativeKey, Some(ks)) => format!("native({ks})"),
+            (DeviceAuthKind::NativeKey, None) => "native".to_owned(),
+            (DeviceAuthKind::WebAuthn, _) => "webauthn".to_owned(),
+        };
         println!(
-            "{:<36}  {:<18}  {:<16}  {:<22}  {:<18}  {}",
+            "{:<36}  {:<18}  {:<24}  {:<16}  {:<22}  {:<18}  {}",
             d.device_id,
             d.label,
+            kind_str,
             d.bound_tailscale_node_id,
             d.allowed_workspaces.join(","),
             perms,

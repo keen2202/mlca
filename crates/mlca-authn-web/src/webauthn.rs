@@ -978,6 +978,8 @@ mod tests {
         let device = TrustedDevice {
             device_id: "dev-1".into(),
             label: "iPhone".into(),
+            auth_kind: mlca_authz::DeviceAuthKind::WebAuthn,
+            keystore_backend: None,
             cred_id: verified_reg.registration.cred_id.clone(),
             public_key: verified_reg.registration.public_key.clone(),
             sign_count: verified_reg.registration.sign_count,
@@ -1065,6 +1067,8 @@ mod tests {
         let device = TrustedDevice {
             device_id: "dev-1".into(),
             label: "iPhone".into(),
+            auth_kind: mlca_authz::DeviceAuthKind::WebAuthn,
+            keystore_backend: None,
             cred_id: verified_reg.registration.cred_id.clone(),
             public_key: verified_reg.registration.public_key.clone(),
             sign_count: verified_reg.registration.sign_count,
@@ -1168,6 +1172,8 @@ mod tests {
         let device = TrustedDevice {
             device_id: "dev-1".into(),
             label: "iPhone".into(),
+            auth_kind: mlca_authz::DeviceAuthKind::WebAuthn,
+            keystore_backend: None,
             cred_id: verified_reg.registration.cred_id.clone(),
             public_key: verified_reg.registration.public_key.clone(),
             sign_count: verified_reg.registration.sign_count,

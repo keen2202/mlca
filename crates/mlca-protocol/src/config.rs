@@ -16,6 +16,9 @@ pub const MAX_TRANSCRIPT_MAX_READ_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_WINDOW_MAX_FRAME_BYTES: usize = 1024 * 1024;
 pub const MIN_WINDOW_MAX_FRAME_BYTES: usize = 4096;
 pub const MAX_WINDOW_MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
+pub const DEFAULT_NATIVE_CHALLENGE_TTL_SECS: u64 = 60;
+pub const MIN_NATIVE_CHALLENGE_TTL_SECS: u64 = 10;
+pub const MAX_NATIVE_CHALLENGE_TTL_SECS: u64 = 300;
 
 /// Workspace-scoped permission roles (`docs/02 §4.1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -129,6 +132,8 @@ pub struct MlcaConfig {
     pub dsh_web: DshWebBridgeConfig,
     #[serde(default)]
     pub window_preview: SingleWindowPreviewConfig,
+    #[serde(default)]
+    pub native_client: NativeClientConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,6 +286,34 @@ pub struct ExtensionsConfig {
     pub single_window_preview: bool,
     #[serde(default)]
     pub external_third_party_plugins: bool,
+    #[serde(default)]
+    pub native_app_client: bool,
+}
+
+/// Optional configuration for Stage 3 independent native client authn (`docs/02 §3.4`, `docs/06 §1`).
+/// Cold zero-overhead when `extensions.native_app_client = false`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeClientConfig {
+    /// Optional tighter idle sliding TTL override for native bearer sessions (<= security.session_idle_ttl_secs).
+    #[serde(default)]
+    pub token_idle_ttl_secs: Option<u64>,
+    /// Optional tighter absolute TTL override for native bearer sessions (<= security.session_abs_ttl_secs).
+    #[serde(default)]
+    pub token_abs_ttl_secs: Option<u64>,
+    /// Single-use PoP challenge TTL in seconds (10..=300, default 60).
+    #[serde(default = "default_native_challenge_ttl_secs")]
+    pub challenge_ttl_secs: u64,
+}
+
+impl Default for NativeClientConfig {
+    fn default() -> Self {
+        Self {
+            token_idle_ttl_secs: None,
+            token_abs_ttl_secs: None,
+            challenge_ttl_secs: DEFAULT_NATIVE_CHALLENGE_TTL_SECS,
+        }
+    }
 }
 
 /// Optional configuration for Stage 3 Gate-1 `status_only_notification` (`docs/05 §4`).
@@ -673,7 +706,55 @@ impl MlcaConfig {
             }
         }
 
+        if self.extensions.native_app_client {
+            if self.native_client.challenge_ttl_secs < MIN_NATIVE_CHALLENGE_TTL_SECS
+                || self.native_client.challenge_ttl_secs > MAX_NATIVE_CHALLENGE_TTL_SECS
+            {
+                return Err(ConfigError::InvalidValue {
+                    field: "native_client.challenge_ttl_secs".into(),
+                    reason: format!(
+                        "must be between {MIN_NATIVE_CHALLENGE_TTL_SECS} and {MAX_NATIVE_CHALLENGE_TTL_SECS}"
+                    ),
+                });
+            }
+            if let Some(idle) = self.native_client.token_idle_ttl_secs {
+                if idle == 0 || idle > self.security.session_idle_ttl_secs {
+                    return Err(ConfigError::InvalidValue {
+                        field: "native_client.token_idle_ttl_secs".into(),
+                        reason: "must be > 0 and <= security.session_idle_ttl_secs".into(),
+                    });
+                }
+            }
+            if let Some(abs) = self.native_client.token_abs_ttl_secs {
+                if abs == 0 || abs > self.security.session_abs_ttl_secs {
+                    return Err(ConfigError::InvalidValue {
+                        field: "native_client.token_abs_ttl_secs".into(),
+                        reason: "must be > 0 and <= security.session_abs_ttl_secs".into(),
+                    });
+                }
+            }
+            if self.effective_native_idle_ttl_secs() > self.effective_native_abs_ttl_secs() {
+                return Err(ConfigError::InvalidValue {
+                    field: "native_client.token_idle_ttl_secs".into(),
+                    reason: "effective native idle TTL must be <= effective native absolute TTL"
+                        .into(),
+                });
+            }
+        }
+
         Ok(())
+    }
+
+    pub fn effective_native_idle_ttl_secs(&self) -> u64 {
+        self.native_client
+            .token_idle_ttl_secs
+            .unwrap_or(self.security.session_idle_ttl_secs)
+    }
+
+    pub fn effective_native_abs_ttl_secs(&self) -> u64 {
+        self.native_client
+            .token_abs_ttl_secs
+            .unwrap_or(self.security.session_abs_ttl_secs)
     }
 
     pub fn workspace(&self, workspace_id: &str) -> Option<&WorkspaceConfig> {
@@ -843,6 +924,9 @@ fn default_transcript_max_read_bytes() -> usize {
 }
 fn default_window_max_frame_bytes() -> usize {
     DEFAULT_WINDOW_MAX_FRAME_BYTES
+}
+fn default_native_challenge_ttl_secs() -> u64 {
+    DEFAULT_NATIVE_CHALLENGE_TTL_SECS
 }
 
 fn validate_dsh_web_bridge(
@@ -1155,6 +1239,47 @@ single_window_preview       = false
         );
         let parsed_tr = MlcaConfig::parse_and_validate(&transcript_ok).unwrap();
         assert!(parsed_tr.extensions.readonly_transcript_adapter);
+
+        // Stage 3 independent native client defaults to disabled (cold zero-overhead).
+        assert!(!parsed_tr.extensions.native_app_client);
+
+        // Enabling `native_app_client = true` validates tighter TTL overrides and challenge bounds.
+        let native_base = DOCS_06_STANDARD_CONFIG.replace(
+            "single_window_preview       = false",
+            "single_window_preview       = false\nnative_app_client           = true",
+        );
+        let native_ok = format!(
+            "{native_base}\n[native_client]\ntoken_idle_ttl_secs = 1800\ntoken_abs_ttl_secs = 7200\nchallenge_ttl_secs = 45\n"
+        );
+        let parsed_nat = MlcaConfig::parse_and_validate(&native_ok).unwrap();
+        assert!(parsed_nat.extensions.native_app_client);
+        assert_eq!(parsed_nat.effective_native_idle_ttl_secs(), 1800);
+        assert_eq!(parsed_nat.effective_native_abs_ttl_secs(), 7200);
+        assert_eq!(parsed_nat.native_client.challenge_ttl_secs, 45);
+
+        let native_bad_idle = format!(
+            "{native_base}\n[native_client]\ntoken_idle_ttl_secs = 99999\n"
+        );
+        assert!(matches!(
+            MlcaConfig::parse_and_validate(&native_bad_idle),
+            Err(ConfigError::InvalidValue { field, .. }) if field == "native_client.token_idle_ttl_secs"
+        ));
+
+        let native_bad_order = format!(
+            "{native_base}\n[native_client]\ntoken_idle_ttl_secs = 3600\ntoken_abs_ttl_secs = 1800\n"
+        );
+        assert!(matches!(
+            MlcaConfig::parse_and_validate(&native_bad_order),
+            Err(ConfigError::InvalidValue { field, .. }) if field == "native_client.token_idle_ttl_secs"
+        ));
+
+        let native_bad_challenge = format!(
+            "{native_base}\n[native_client]\nchallenge_ttl_secs = 5\n"
+        );
+        assert!(matches!(
+            MlcaConfig::parse_and_validate(&native_bad_challenge),
+            Err(ConfigError::InvalidValue { field, .. }) if field == "native_client.challenge_ttl_secs"
+        ));
     }
 
     #[test]
