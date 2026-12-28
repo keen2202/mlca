@@ -1,11 +1,11 @@
 #![deny(warnings)]
 
-//! Stage 3 Gate-3 OS Kernel-Level Mandatory Sandbox Engine (`docs/05 §1, §2, §5`).
+//! Stage 3 Gate-3 OS Kernel-Level Mandatory Sandbox Engine & External Plugin Host (`docs/05 §1, §2, §5`).
 //!
 //! Honest Principle (`docs/05 §1`):
 //! *"Separate subprocess + declarative manifest (`plugin.toml`) != OS sandbox."*
 //! External plugin binaries MUST NOT be executed unless kernel-enforced filesystem, network, and
-//! subprocess/ptrace restrictions are active and verified (`enforce_strict = true`, fail-closed).
+//! subprocess/ptrace restrictions are active and verified (fail-closed).
 //!
 //! Platform Enforcement Implemented Here:
 //! - **Linux (`x86_64`)**:
@@ -17,12 +17,30 @@
 //!      `connect`, `bind`, `listen`, `accept`, `accept4`, `sendto`, `recvfrom`, `sendmsg`, `ptrace`,
 //!      `process_vm_readv/writev`, `fork`, `vfork`, and non-thread `clone` (`(flags & CLONE_THREAD)==0`)
 //!      at the kernel boundary (`EPERM`), leaving only inherited anonymous stdin/stdout pipes.
-//! - **Windows**:
-//!   - Win32 Job Object with `JOB_OBJECT_LIMIT_ACTIVE_PROCESS` (`ActiveProcessLimit = 1`, blocking
-//!     any child process spawn), `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and UI/clipboard isolation
-//!     (`JOB_OBJECT_UILIMIT_HANDLES | GLOBALATOMS | READCLIPBOARD | WRITECLIPBOARD | DESKTOP | EXITWINDOWS`);
-//!     Note: full Windows `AppContainer` filesystem/network token isolation remains required before
-//!     opening `external_third_party_plugins` on Windows (`supports_full_gate3_isolation() == false` on non-Linux).
+//! - **Windows (`x86_64` / `aarch64`)**:
+//!   1. **Zero-Capability `AppContainer` (`CreateAppContainerProfile` + `SECURITY_CAPABILITIES`)**:
+//!      Spawns child process inside a 0-capability AppContainer SID via
+//!      `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` (stripping all internet/private-network and
+//!      user-profile filesystem capabilities at the Windows kernel token layer), paired with
+//!      `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (strictly inheriting only anonymous stdin/stdout/stderr pipes).
+//!   2. **Scoped Read-Only ACLs**: Temporarily grants strictly `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`
+//!      to the AppContainer SID ONLY on explicitly whitelisted canonical read-only paths and revokes on Drop.
+//!   3. **Win32 Job Object**: `JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 1` (blocks child process spawning),
+//!      `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and full UI/clipboard isolation.
+//! - **macOS**:
+//!   - `macos_sandbox` Seatbelt interface reserved and strictly fail-closed until verified on real macOS hardware.
+
+pub mod host;
+pub mod manifest;
+
+pub use host::{
+    audit_plugins_for_doctor, ExternalPluginHost, PluginHostError, PluginInvocationChunk,
+    PLUGIN_VIEW_HTTP_CSP, PLUGIN_VIEW_META_CSP,
+};
+pub use manifest::{
+    compute_file_sha256_hex, is_denylisted_secret_path, load_and_validate_manifest,
+    verify_file_sha256, LoadedManifest, ManifestError, PluginManifest,
+};
 
 #[cfg_attr(
     not(all(target_os = "linux", target_arch = "x86_64")),
@@ -80,9 +98,69 @@ pub fn supports_full_gate3_kernel_isolation() -> bool {
     {
         linux_sandbox::probe_landlock_abi() >= 1
     }
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(windows)]
+    {
+        windows_sandbox::probe_windows_appcontainer_available()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_sandbox::supports_seatbelt_gate3()
+    }
+    #[cfg(all(
+        not(windows),
+        not(target_os = "macos"),
+        not(all(target_os = "linux", target_arch = "x86_64"))
+    ))]
     {
         false
+    }
+}
+
+/// Human-readable status description of Gate-3 kernel sandbox readiness for `mlca doctor`.
+pub fn describe_gate3_kernel_sandbox() -> (bool, String) {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let abi = linux_sandbox::probe_landlock_abi();
+        if abi >= 1 {
+            (
+                true,
+                format!("Linux Landlock LSM (ABI v{abi}) + Seccomp-BPF kernel isolation ready"),
+            )
+        } else {
+            (
+                false,
+                "Linux Landlock LSM unavailable in running kernel (fail-closed)".into(),
+            )
+        }
+    }
+    #[cfg(windows)]
+    {
+        if windows_sandbox::probe_windows_appcontainer_available() {
+            (
+                true,
+                "Windows 0-capability AppContainer + Win32 JobObject (ACTIVE_PROCESS=1) kernel isolation ready".into(),
+            )
+        } else {
+            (
+                false,
+                "Windows AppContainer profile or JobObject probe failed (fail-closed)".into(),
+            )
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_sandbox::describe_seatbelt_gate3()
+    }
+    #[cfg(all(
+        not(windows),
+        not(target_os = "macos"),
+        not(all(target_os = "linux", target_arch = "x86_64"))
+    ))]
+    {
+        (
+            false,
+            "Gate-3 OS kernel isolation is not supported on this platform/architecture (fail-closed)".into(),
+        )
     }
 }
 
@@ -120,21 +198,23 @@ pub fn run_sandboxed_plugin(
 
     #[cfg(windows)]
     {
-        let _ = (&canon_ro, stdin_payload);
-        // Fail-closed for full Gate-3 third-party execution until AppContainer FS/Net token is paired
-        // with our JobObject helper (`enforce_windows_job_limits`), matching `docs/05 §5`.
-        let _ = windows_sandbox::enforce_windows_job_limits;
-        Err(SandboxError::KernelIsolationUnavailable(
-            "Windows AppContainer FS/Network token isolation pending Gate-3 Windows verification"
-                .into(),
-        ))
+        windows_sandbox::exec_windows_sandboxed(policy, &canon_ro, stdin_payload)
     }
 
-    #[cfg(all(not(windows), not(all(target_os = "linux", target_arch = "x86_64"))))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_sandbox::exec_macos_sandboxed(policy, &canon_ro, stdin_payload)
+    }
+
+    #[cfg(all(
+        not(windows),
+        not(target_os = "macos"),
+        not(all(target_os = "linux", target_arch = "x86_64"))
+    ))]
     {
         let _ = (&canon_ro, stdin_payload);
         Err(SandboxError::KernelIsolationUnavailable(
-            "Gate-3 kernel Landlock+Seccomp sandbox requires Linux x86_64".into(),
+            "Gate-3 kernel sandbox is not supported on this host architecture".into(),
         ))
     }
 }
@@ -245,7 +325,7 @@ mod linux_sandbox {
         let ret = unsafe {
             libc::syscall(
                 SYS_LANDLOCK_CREATE_RULESET,
-                std::ptr::null::< libc::c_void>(),
+                std::ptr::null::<libc::c_void>(),
                 0usize,
                 LANDLOCK_CREATE_RULESET_VERSION,
             )
@@ -516,11 +596,62 @@ mod linux_sandbox {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos_sandbox {
+    use super::*;
+
+    /// macOS Seatbelt (`sandbox_init` / `sandbox-exec`) interface reservation.
+    /// Fails closed until real macOS escape verification suite is executed on Apple hardware.
+    pub(super) fn supports_seatbelt_gate3() -> bool {
+        false
+    }
+
+    pub(super) fn describe_seatbelt_gate3() -> (bool, String) {
+        (
+            false,
+            "macOS Seatbelt Gate-3 sandbox interface reserved (fail-closed pending macOS hardware escape verification)".into(),
+        )
+    }
+
+    pub(super) fn exec_macos_sandboxed(
+        _policy: &PluginSandboxPolicy,
+        _canon_ro: &[PathBuf],
+        _stdin_payload: &[u8],
+    ) -> Result<SandboxedOutput, SandboxError> {
+        Err(SandboxError::KernelIsolationUnavailable(
+            "macOS Seatbelt Gate-3 sandbox is interface-reserved and fails closed".into(),
+        ))
+    }
+}
+
 #[cfg(windows)]
 mod windows_sandbox {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::ffi::{c_void, OsStr};
     use std::io;
-    use std::ptr::null;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, LocalFree, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
+        GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID,
+        TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    };
+    use windows_sys::Win32::Security::Isolation::{
+        CreateAppContainerProfile, DeleteAppContainerProfile,
+        DeriveAppContainerSidFromAppContainerName,
+    };
+    use windows_sys::Win32::Security::{
+        FreeSid, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE,
+        PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        ReadFile, WriteFile, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+    };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions,
         JobObjectExtendedLimitInformation, SetInformationJobObject,
@@ -531,6 +662,558 @@ mod windows_sandbox {
         JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS,
         JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
     };
+    use windows_sys::Win32::System::Pipes::CreatePipe;
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+        InitializeProcThreadAttributeList, ResumeThread, TerminateProcess,
+        UpdateProcThreadAttribute, WaitForSingleObject, CREATE_SUSPENDED,
+        CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
+        PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    };
+
+    const HRESULT_ERROR_ALREADY_EXISTS: i32 = 0x8007_00B7u32 as i32;
+
+    struct OwnedSid(PSID);
+    impl Drop for OwnedSid {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    FreeSid(self.0);
+                }
+            }
+        }
+    }
+
+    struct OwnedHandle(HANDLE);
+    impl OwnedHandle {
+        fn raw(&self) -> HANDLE {
+            self.0
+        }
+        fn take(mut self) -> HANDLE {
+            let h = self.0;
+            self.0 = null_mut();
+            h
+        }
+    }
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct SendHandle(HANDLE);
+    impl SendHandle {
+        fn raw(&self) -> HANDLE {
+            self.0
+        }
+    }
+    // SAFETY: Win32 anonymous pipe handles are kernel objects safe to transfer to a worker thread.
+    unsafe impl Send for SendHandle {}
+    impl Drop for SendHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    /// RAII guard revoking temporary AppContainer read-only ACEs as soon as the sandbox run finishes.
+    struct ScopedReadonlyAclGuard {
+        sid: PSID,
+        paths: Vec<Vec<u16>>,
+    }
+
+    impl ScopedReadonlyAclGuard {
+        fn grant_all(sid: PSID, paths: &[PathBuf]) -> Result<Self, SandboxError> {
+            let mut granted: Vec<Vec<u16>> = Vec::with_capacity(paths.len());
+            for p in paths {
+                let clean = strip_verbatim_prefix(p);
+                let wide = to_wide_null(&clean);
+                if let Err(err) = modify_path_dacl_for_sid(&wide, sid, GRANT_ACCESS) {
+                    // Roll back any already-granted ACEs cleanly.
+                    for prev in granted.into_iter().rev() {
+                        let _ = modify_path_dacl_for_sid(&prev, sid, REVOKE_ACCESS);
+                    }
+                    return Err(SandboxError::Io(format!(
+                        "failed to grant AppContainer read-only ACL on '{}': {err}",
+                        p.display()
+                    )));
+                }
+                granted.push(wide);
+            }
+            Ok(Self {
+                sid,
+                paths: granted,
+            })
+        }
+    }
+
+    impl Drop for ScopedReadonlyAclGuard {
+        fn drop(&mut self) {
+            for wide in self.paths.iter().rev() {
+                let _ = modify_path_dacl_for_sid(wide, self.sid, REVOKE_ACCESS);
+            }
+        }
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn strip_verbatim_prefix(p: &Path) -> String {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            rest.to_owned()
+        } else {
+            s.into_owned()
+        }
+    }
+
+    fn acquire_appcontainer_sid(profile_name: &str) -> io::Result<OwnedSid> {
+        let name_w = to_wide_null(profile_name);
+        let disp_w = to_wide_null("MLCA Gate-3 Sandboxed Plugin");
+        let desc_w = to_wide_null("Zero-capability AppContainer sandbox for MLCA external plugin");
+        let mut sid: PSID = null_mut();
+        // SAFETY: creating a 0-capability AppContainer profile (`pCapabilities = NULL`, `dwCapabilityCount = 0`).
+        let hr = unsafe {
+            CreateAppContainerProfile(
+                name_w.as_ptr(),
+                disp_w.as_ptr(),
+                desc_w.as_ptr(),
+                null(),
+                0,
+                &mut sid,
+            )
+        };
+        if hr == 0 && !sid.is_null() {
+            return Ok(OwnedSid(sid));
+        }
+        if hr == HRESULT_ERROR_ALREADY_EXISTS {
+            let hr2 = unsafe {
+                DeriveAppContainerSidFromAppContainerName(name_w.as_ptr(), &mut sid)
+            };
+            if hr2 == 0 && !sid.is_null() {
+                return Ok(OwnedSid(sid));
+            }
+            return Err(io::Error::from_raw_os_error(hr2));
+        }
+        Err(io::Error::from_raw_os_error(hr))
+    }
+
+    /// Probes whether Windows AppContainer profile creation/derivation and JobObject creation work.
+    pub(super) fn probe_windows_appcontainer_available() -> bool {
+        let probe_name = "mlca.gate3.probe";
+        let Ok(_sid) = acquire_appcontainer_sid(probe_name) else {
+            return false;
+        };
+        let job = unsafe { CreateJobObjectW(null(), null()) };
+        if job.is_null() {
+            return false;
+        }
+        unsafe {
+            CloseHandle(job);
+            let name_w = to_wide_null(probe_name);
+            let _ = DeleteAppContainerProfile(name_w.as_ptr());
+        }
+        true
+    }
+
+    fn modify_path_dacl_for_sid(
+        path_wide: &[u16],
+        sid: PSID,
+        access_mode: i32,
+    ) -> io::Result<()> {
+        let mut old_dacl: *mut ACL = null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+        let rc = unsafe {
+            GetNamedSecurityInfoW(
+                path_wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut old_dacl,
+                null_mut(),
+                &mut sd,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+
+        // Strictly read/execute ONLY — NEVER FILE_GENERIC_WRITE or DELETE!
+        let ea = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+            grfAccessMode: access_mode,
+            grfInheritance: OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: null_mut(),
+                MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_UNKNOWN,
+                ptstrName: sid as *mut u16,
+            },
+        };
+
+        let mut new_dacl: *mut ACL = null_mut();
+        let rc2 = unsafe { SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) };
+        if rc2 != 0 {
+            if !sd.is_null() {
+                unsafe {
+                    LocalFree(sd);
+                }
+            }
+            return Err(io::Error::from_raw_os_error(rc2 as i32));
+        }
+
+        let rc3 = unsafe {
+            SetNamedSecurityInfoW(
+                path_wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                new_dacl,
+                null_mut(),
+            )
+        };
+        unsafe {
+            if !new_dacl.is_null() {
+                LocalFree(new_dacl as *mut c_void);
+            }
+            if !sd.is_null() {
+                LocalFree(sd);
+            }
+        }
+        if rc3 != 0 {
+            return Err(io::Error::from_raw_os_error(rc3 as i32));
+        }
+        Ok(())
+    }
+
+    fn create_pipe_pair(child_reads: bool) -> io::Result<(OwnedHandle, OwnedHandle)> {
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: null_mut(),
+            bInheritHandle: 1,
+        };
+        let mut r: HANDLE = null_mut();
+        let mut w: HANDLE = null_mut();
+        if unsafe { CreatePipe(&mut r, &mut w, &sa, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let read_h = OwnedHandle(r);
+        let write_h = OwnedHandle(w);
+        // Mark the parent-side end non-inheritable so only exact child stdio ends cross into AppContainer.
+        let parent_end = if child_reads {
+            write_h.raw()
+        } else {
+            read_h.raw()
+        };
+        if unsafe { SetHandleInformation(parent_end, HANDLE_FLAG_INHERIT, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((read_h, write_h))
+    }
+
+    fn quote_windows_arg(arg: &str) -> String {
+        if !arg.is_empty() && !arg.chars().any(|c| c == ' ' || c == '\t' || c == '"') {
+            return arg.to_owned();
+        }
+        let mut out = String::from("\"");
+        let mut backslashes = 0usize;
+        for ch in arg.chars() {
+            if ch == '\\' {
+                backslashes += 1;
+            } else if ch == '"' {
+                out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            } else {
+                out.push_str(&"\\".repeat(backslashes));
+                out.push(ch);
+                backslashes = 0;
+            }
+        }
+        out.push_str(&"\\".repeat(backslashes * 2));
+        out.push('"');
+        out
+    }
+
+    fn build_clean_unicode_env_block(clean_env: &[(String, String)]) -> Vec<u16> {
+        let mut entries: Vec<(String, String)> = clean_env.to_vec();
+        if !entries
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("SYSTEMROOT"))
+        {
+            if let Ok(sr) = std::env::var("SYSTEMROOT") {
+                entries.push(("SYSTEMROOT".into(), sr));
+            }
+        }
+        let mut block = Vec::new();
+        for (k, v) in entries {
+            block.extend(OsStr::new(&format!("{k}={v}")).encode_wide());
+            block.push(0);
+        }
+        block.push(0);
+        block
+    }
+
+    fn read_all_win_pipe(h: HANDLE) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let mut n: u32 = 0;
+            let ok = unsafe { ReadFile(h, buf.as_mut_ptr(), buf.len() as u32, &mut n, null_mut()) };
+            if ok == 0 || n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n as usize]);
+        }
+        out
+    }
+
+    fn write_all_win_pipe(h: HANDLE, mut data: &[u8]) {
+        while !data.is_empty() {
+            let chunk = data.len().min(64 * 1024) as u32;
+            let mut written: u32 = 0;
+            let ok = unsafe { WriteFile(h, data.as_ptr(), chunk, &mut written, null_mut()) };
+            if ok == 0 || written == 0 {
+                break;
+            }
+            data = &data[written as usize..];
+        }
+    }
+
+    pub(super) fn exec_windows_sandboxed(
+        policy: &PluginSandboxPolicy,
+        canon_ro: &[PathBuf],
+        stdin_payload: &[u8],
+    ) -> Result<SandboxedOutput, SandboxError> {
+        let prog_canon = std::fs::canonicalize(&policy.program)
+            .map_err(|e| SandboxError::InvalidPolicy(format!("program canonicalize failed: {e}")))?;
+
+        let mut digest = Sha256::new();
+        digest.update(prog_canon.to_string_lossy().as_bytes());
+        let hash = digest.finalize();
+        let hex_prefix: String = hash[..8].iter().map(|b| format!("{b:02x}")).collect();
+        let profile_name = format!("mlca.gate3.{hex_prefix}");
+
+        let sid = acquire_appcontainer_sid(&profile_name).map_err(|e| {
+            SandboxError::KernelIsolationUnavailable(format!(
+                "AppContainer profile creation failed: {e}"
+            ))
+        })?;
+
+        // Grant temporary read/execute ACLs ONLY on explicitly allowlisted paths + program binary.
+        let mut acl_paths = canon_ro.to_vec();
+        if !acl_paths.iter().any(|p| p == &prog_canon) {
+            acl_paths.push(prog_canon.clone());
+        }
+        let _acl_guard = ScopedReadonlyAclGuard::grant_all(sid.0, &acl_paths)?;
+
+        let (stdin_r, stdin_w) =
+            create_pipe_pair(true).map_err(|e| SandboxError::Io(e.to_string()))?;
+        let (stdout_r, stdout_w) =
+            create_pipe_pair(false).map_err(|e| SandboxError::Io(e.to_string()))?;
+        let (stderr_r, stderr_w) =
+            create_pipe_pair(false).map_err(|e| SandboxError::Io(e.to_string()))?;
+
+        let mut sec_caps = SECURITY_CAPABILITIES {
+            AppContainerSid: sid.0,
+            Capabilities: null_mut(),
+            CapabilityCount: 0,
+            Reserved: 0,
+        };
+        let mut inherit_handles = [stdin_r.raw(), stdout_w.raw(), stderr_w.raw()];
+
+        let mut attr_list_size: usize = 0;
+        unsafe {
+            let _ = InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut attr_list_size);
+        }
+        if attr_list_size == 0 {
+            return Err(SandboxError::Io(
+                "InitializeProcThreadAttributeList size probe failed".into(),
+            ));
+        }
+        let mut attr_buf = vec![0u8; attr_list_size];
+        let attr_list = attr_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+        if unsafe { InitializeProcThreadAttributeList(attr_list, 2, 0, &mut attr_list_size) } == 0 {
+            return Err(SandboxError::Io(format!(
+                "InitializeProcThreadAttributeList failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+
+        struct AttrListGuard(LPPROC_THREAD_ATTRIBUTE_LIST);
+        impl Drop for AttrListGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    DeleteProcThreadAttributeList(self.0);
+                }
+            }
+        }
+        let _attr_guard = AttrListGuard(attr_list);
+
+        if unsafe {
+            UpdateProcThreadAttribute(
+                attr_list,
+                0,
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+                &mut sec_caps as *mut SECURITY_CAPABILITIES as *const c_void,
+                std::mem::size_of::<SECURITY_CAPABILITIES>(),
+                null_mut(),
+                null(),
+            )
+        } == 0
+        {
+            return Err(SandboxError::KernelIsolationUnavailable(format!(
+                "UpdateProcThreadAttribute(SECURITY_CAPABILITIES) failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+
+        if unsafe {
+            UpdateProcThreadAttribute(
+                attr_list,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                inherit_handles.as_mut_ptr() as *const c_void,
+                std::mem::size_of_val(&inherit_handles),
+                null_mut(),
+                null(),
+            )
+        } == 0
+        {
+            return Err(SandboxError::Io(format!(
+                "UpdateProcThreadAttribute(HANDLE_LIST) failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+
+        let prog_clean = strip_verbatim_prefix(&prog_canon);
+        let mut cmdline_parts = vec![quote_windows_arg(&prog_clean)];
+        for a in &policy.args {
+            cmdline_parts.push(quote_windows_arg(a));
+        }
+        let mut cmdline_w = to_wide_null(&cmdline_parts.join(" "));
+        let app_w = to_wide_null(&prog_clean);
+        let env_block = build_clean_unicode_env_block(&policy.clean_env);
+
+        let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+        si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = stdin_r.raw();
+        si.StartupInfo.hStdOutput = stdout_w.raw();
+        si.StartupInfo.hStdError = stderr_w.raw();
+        si.lpAttributeList = attr_list;
+
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        let created = unsafe {
+            CreateProcessW(
+                app_w.as_ptr(),
+                cmdline_w.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                env_block.as_ptr() as *const c_void,
+                null(),
+                &si.StartupInfo,
+                &mut pi,
+            )
+        };
+        if created == 0 {
+            return Err(SandboxError::Io(format!(
+                "CreateProcessW(AppContainer) failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+
+        let proc_h = OwnedHandle(pi.hProcess);
+        let thread_h = OwnedHandle(pi.hThread);
+        // Close child-side pipe ends in parent immediately so EOF propagates cleanly.
+        drop(stdin_r);
+        drop(stdout_w);
+        drop(stderr_w);
+
+        // Attach single-process-capped (`ACTIVE_PROCESS=1`), kill-on-close, UI-isolated JobObject BEFORE resuming!
+        let job_h = match enforce_windows_job_limits(proc_h.raw()) {
+            Ok(j) => OwnedHandle(j),
+            Err(err) => {
+                unsafe {
+                    let _ = TerminateProcess(proc_h.raw(), 1);
+                }
+                return Err(SandboxError::KernelIsolationUnavailable(format!(
+                    "JobObject assignment failed: {err}"
+                )));
+            }
+        };
+
+        if unsafe { ResumeThread(thread_h.raw()) } == u32::MAX {
+            unsafe {
+                let _ = TerminateProcess(proc_h.raw(), 1);
+            }
+            return Err(SandboxError::Io("ResumeThread failed".into()));
+        }
+
+        let in_h = SendHandle(stdin_w.take());
+        let payload = stdin_payload.to_vec();
+        let in_thread = std::thread::spawn(move || {
+            write_all_win_pipe(in_h.raw(), &payload);
+            drop(in_h);
+        });
+
+        let out_h = SendHandle(stdout_r.take());
+        let out_thread = std::thread::spawn(move || {
+            let h = out_h;
+            read_all_win_pipe(h.raw())
+        });
+
+        let err_h = SendHandle(stderr_r.take());
+        let err_thread = std::thread::spawn(move || {
+            let h = err_h;
+            read_all_win_pipe(h.raw())
+        });
+
+        let timeout_ms = policy.timeout.as_millis().min(u32::MAX as u128) as u32;
+        let wait_rc = unsafe { WaitForSingleObject(proc_h.raw(), timeout_ms) };
+        if wait_rc != WAIT_OBJECT_0 {
+            unsafe {
+                let _ = TerminateProcess(proc_h.raw(), 1);
+            }
+            drop(job_h);
+            let _ = in_thread.join();
+            let _ = out_thread.join();
+            let _ = err_thread.join();
+            return Err(SandboxError::TimedOut(policy.timeout));
+        }
+
+        let mut exit_code: u32 = 1;
+        unsafe {
+            let _ = GetExitCodeProcess(proc_h.raw(), &mut exit_code);
+        }
+        drop(job_h);
+        let _ = in_thread.join();
+        let stdout = out_thread.join().unwrap_or_default();
+        let stderr = err_thread.join().unwrap_or_default();
+
+        Ok(SandboxedOutput {
+            exit_code: Some(exit_code as i32),
+            stdout,
+            stderr,
+        })
+    }
 
     /// Creates and attaches a single-process-capped (`ActiveProcessLimit = 1`), kill-on-close,
     /// UI/clipboard-isolated Win32 Job Object (`docs/05 §5` Row 3).
@@ -729,6 +1412,63 @@ print(f"stdin={{stdin_msg}}|ro={{allowed_data}}|fs_read={{fs_read_blocked}}|fs_w
         assert_eq!(
             stdout_str.trim(),
             "stdin=PING_OVER_PIPE|ro=SAFE_TRANSCRIPT_LINE|fs_read=True|fs_write=True|net=True|fork=True|ptrace=True"
+        );
+        assert!(!write_target.exists(), "write escape file must not exist");
+    }
+
+    /// Real Windows AppContainer + JobObject escape verification suite (`docs/05 §5`).
+    /// Cross-compiled via `cargo test --target x86_64-pc-windows-gnu --no-run` and executed on Windows hosts.
+    #[cfg(windows)]
+    #[test]
+    fn windows_appcontainer_blocks_file_escape_write_network_and_child_spawn() {
+        assert!(
+            supports_full_gate3_kernel_isolation(),
+            "expected Windows AppContainer + JobObject isolation to be available"
+        );
+
+        let allowed_dir = tempfile::TempDir::new().unwrap();
+        let secret_dir = tempfile::TempDir::new().unwrap();
+        let allowed_file = allowed_dir.path().join("public.txt");
+        let secret_file = secret_dir.path().join("secret.key");
+        let write_target = allowed_dir.path().join("pwned.txt");
+        std::fs::write(&allowed_file, b"ALLOWED_WIN_CONTENT").unwrap();
+        std::fs::write(&secret_file, b"TOP_SECRET_WIN_KEY").unwrap();
+
+        let ps_path = PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+        if !ps_path.exists() {
+            return;
+        }
+        let script = format!(
+            concat!(
+                "$ro = (Get-Content -Raw '{}').Trim(); ",
+                "$fsReadBlocked = $false; try {{ Get-Content '{}' -ErrorAction Stop | Out-Null }} catch {{ $fsReadBlocked = $true }}; ",
+                "$fsWriteBlocked = $false; try {{ Set-Content '{}' 'bad' -ErrorAction Stop }} catch {{ $fsWriteBlocked = $true }}; ",
+                "$netBlocked = $false; try {{ $c = New-Object System.Net.Sockets.TcpClient; $c.Connect('127.0.0.1', 80) }} catch {{ $netBlocked = $true }}; ",
+                "$spawnBlocked = $false; try {{ Start-Process 'cmd.exe' '/c echo hi' -Wait -ErrorAction Stop }} catch {{ $spawnBlocked = $true }}; ",
+                "Write-Output \"ro=$ro|fs_read=$fsReadBlocked|fs_write=$fsWriteBlocked|net=$netBlocked|spawn=$spawnBlocked\""
+            ),
+            allowed_file.display(),
+            secret_file.display(),
+            write_target.display()
+        );
+
+        let policy = PluginSandboxPolicy {
+            program: ps_path,
+            args: vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                script,
+            ],
+            readonly_paths: vec![allowed_dir.path().to_path_buf()],
+            clean_env: vec![],
+            timeout: Duration::from_secs(10),
+        };
+        let out = run_sandboxed_plugin(&policy, b"").unwrap();
+        let stdout_str = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            stdout_str.trim(),
+            "ro=ALLOWED_WIN_CONTENT|fs_read=True|fs_write=True|net=True|spawn=True"
         );
         assert!(!write_target.exists(), "write escape file must not exist");
     }

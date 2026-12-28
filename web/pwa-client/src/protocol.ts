@@ -60,7 +60,59 @@ export interface CatalogListResult {
   exitNodeWarning?: ExitNodeWarning;
   readonlyTranscriptEnabled?: boolean;
   singleWindowPreviewEnabled?: boolean;
+  /** Stage 3 Gate-2A separate Web Origin URL for DSH official Web (`https://<fqdn>:<dsh_port>`). */
   dshWebOrigin?: string;
+  /** Stage 3 Gate-3 kernel-sandboxed external plugins enabled on this host. */
+  externalPluginsEnabled?: boolean;
+}
+
+export interface WindowGrantSummary {
+  workspaceId: string;
+  windowId: string;
+  windowTitle: string;
+  width: number;
+  height: number;
+  allowClipboard: boolean;
+  allowClick: boolean;
+}
+
+export interface WindowStatusResult {
+  activeGrant: WindowGrantSummary | null;
+}
+
+export interface WindowCaptureResult {
+  streamId: number;
+  windowId: string;
+  width: number;
+  height: number;
+  mimeType: string;
+  byteLen: number;
+}
+
+export type WindowClickButton = "left" | "right" | "middle";
+
+export interface PluginSummary {
+  pluginId: string;
+  displayName: string;
+  version: string;
+  hasView: boolean;
+  timeoutSecs: number;
+  maxOutputBytes: number;
+  allowedWorkspaces: string[];
+}
+
+export interface PluginListResult {
+  workspaceId: string;
+  plugins: PluginSummary[];
+}
+
+export interface PluginRunResult {
+  streamId: number;
+  pluginId: string;
+  exitCode: number | null;
+  contentType: string;
+  byteLen: number;
+  truncated: boolean;
 }
 
 export interface TranscriptEntry {

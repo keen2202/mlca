@@ -448,7 +448,7 @@ pub async fn run_doctor_with_config_path(
         audit_unix_file_permissions(config, cfg_p, &mut checks);
     }
 
-    // 9. Stage 3 Gate-2A DSH Web upstream loopback check (only when enabled) & Gate-3 kernel sandbox status
+    // 9. Stage 3 Gate-2A DSH Web upstream, Gate-2B single-window backend, & Gate-3 kernel sandbox / plugins
     if config.extensions.dsh_official_web_forward {
         if let Some(ref up) = config.dsh_web.upstream_addr {
             let origin = config
@@ -463,11 +463,49 @@ pub async fn run_doctor_with_config_path(
         }
     }
 
-    if mlca_plugin_sandbox::supports_full_gate3_kernel_isolation() {
+    if config.extensions.single_window_preview {
+        let (ok, detail) = mlca_stream_single_window::describe_native_window_backend();
+        checks.push(DoctorCheck {
+            name: "extension.single_window_backend".into(),
+            status: if ok {
+                CheckStatus::Pass
+            } else {
+                CheckStatus::Warn
+            },
+            detail,
+        });
+    }
+
+    let (gate3_ok, gate3_detail) = mlca_plugin_sandbox::describe_gate3_kernel_sandbox();
+    if config.extensions.external_third_party_plugins {
+        checks.push(DoctorCheck {
+            name: "sandbox.gate3_kernel".into(),
+            status: if gate3_ok {
+                CheckStatus::Pass
+            } else {
+                CheckStatus::Fail
+            },
+            detail: gate3_detail,
+        });
+        for (plug_id, outcome) in mlca_plugin_sandbox::audit_plugins_for_doctor(config) {
+            match outcome {
+                Ok(detail) => checks.push(DoctorCheck {
+                    name: format!("plugin.{plug_id}"),
+                    status: CheckStatus::Pass,
+                    detail,
+                }),
+                Err(err) => checks.push(DoctorCheck {
+                    name: format!("plugin.{plug_id}"),
+                    status: CheckStatus::Fail,
+                    detail: err,
+                }),
+            }
+        }
+    } else if gate3_ok {
         checks.push(DoctorCheck {
             name: "sandbox.gate3_kernel".into(),
             status: CheckStatus::Pass,
-            detail: "Linux Landlock LSM + Seccomp-BPF kernel isolation available".into(),
+            detail: gate3_detail,
         });
     }
 

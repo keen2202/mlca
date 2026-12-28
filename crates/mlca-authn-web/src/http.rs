@@ -119,6 +119,22 @@ pub trait WsUpgradeHandler: Send + Sync {
     fn handle_ws(&self, conn: ActiveConnectionGuard, socket: WebSocket) -> BoxWsFuture;
 }
 
+/// Errors returned when serving an external plugin's sandboxed frontend HTML view.
+#[derive(Debug, Clone)]
+pub enum PluginViewError {
+    NotFound(String),
+    ViewNotDeclared(String),
+    IntegrityFailed(String),
+}
+
+/// Surface B provider bridging `GET /v1/plugins/:id/view` to Gate-3 `ExternalPluginHost`
+/// without coupling `mlca-authn-web` directly to `mlca-plugin-sandbox`.
+pub trait PluginViewProvider: Send + Sync {
+    fn allowed_workspaces(&self, plugin_id: &str) -> Option<Vec<String>>;
+    fn load_verified_view_html(&self, plugin_id: &str) -> Result<String, PluginViewError>;
+    fn http_csp_header(&self) -> &'static str;
+}
+
 /// Shared state powering the HTTP/WebSocket authentication & routing layer.
 pub struct AuthWebState {
     pub config: Arc<MlcaConfig>,
@@ -127,6 +143,8 @@ pub struct AuthWebState {
     pub webauthn: Arc<WebAuthnService>,
     pub assets: Arc<StaticAssetStore>,
     pub ws_handler: Arc<dyn WsUpgradeHandler>,
+    /// `None` when `extensions.external_third_party_plugins = false` (cold zero-overhead default).
+    pub plugin_views: Option<Arc<dyn PluginViewProvider>>,
 }
 
 const HOST_USER_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -166,6 +184,7 @@ pub fn build_router(state: Arc<AuthWebState>) -> Router {
         // === Surface B: Authorized Business Surface (`docs/02 §3.1`) ===
         .route("/v1/auth/ws-ticket", post(issue_ws_ticket))
         .route("/v1/ws", get(ws_upgrade))
+        .route("/v1/plugins/:plugin_id/view", get(serve_plugin_view))
         .with_state(state)
         .layer(middleware::from_fn_with_state(
             layer0,
@@ -279,10 +298,16 @@ async fn layer0_whois_and_headers_middleware(
     }
 
     let is_static_asset = req.uri().path().starts_with("/assets/");
+    let is_plugin_view =
+        req.uri().path().starts_with("/v1/plugins/") && req.uri().path().ends_with("/view");
     req.extensions_mut().insert(identity);
 
     let mut resp = next.run(req).await;
-    apply_security_headers(resp.headers_mut(), !is_static_asset);
+    // Preserve dedicated `sandbox allow-scripts` + `X-Frame-Options: SAMEORIGIN` headers on successful
+    // `/v1/plugins/:id/view` responses while applying standard strict headers everywhere else.
+    if !(is_plugin_view && resp.status().is_success()) {
+        apply_security_headers(resp.headers_mut(), !is_static_asset);
+    }
     resp
 }
 
@@ -336,7 +361,7 @@ fn apply_security_headers(headers: &mut HeaderMap, no_store: bool) {
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'self'; connect-src 'self' wss:; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+            "default-src 'self'; connect-src 'self' wss:; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'",
         ),
     );
 }
@@ -768,6 +793,92 @@ async fn ws_upgrade(
         .on_upgrade(move |socket| handler.handle_ws(conn_guard, socket))
 }
 
+/// Surface B authenticated sandboxed external plugin HTML view (`docs/05 §5` Row 4).
+/// Enforces opaque origin via HTTP `CSP: ...; sandbox allow-scripts`, zero external network
+/// (`connect-src 'none'`), `Cache-Control: no-store`, workspace `view` perm, and live SHA-256 double-check.
+async fn serve_plugin_view(
+    State(state): State<Arc<AuthWebState>>,
+    AxumPath(plugin_id): AxumPath<String>,
+    headers: HeaderMap,
+    axum::Extension(whois): axum::Extension<WhoIsIdentity>,
+) -> Response {
+    let Some(ref provider) = state.plugin_views else {
+        return json_error_response(
+            StatusCode::NOT_FOUND,
+            "external_third_party_plugins extension is disabled",
+        );
+    };
+    let Some(raw_sid) = extract_sid_cookie(&headers) else {
+        return json_error_response(StatusCode::UNAUTHORIZED, "missing session cookie");
+    };
+    let session = match state
+        .registry
+        .validate_session_cookie(&raw_sid, &whois.stable_node_id)
+    {
+        Ok(s) => s,
+        Err(AuthzError::Unauthenticated | AuthzError::SessionExpired) => {
+            return json_error_response(
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated or session expired",
+            );
+        }
+        Err(err) => return json_error_response(StatusCode::FORBIDDEN, &err.to_string()),
+    };
+
+    let Some(plugin_workspaces) = provider.allowed_workspaces(&plugin_id) else {
+        return json_error_response(StatusCode::NOT_FOUND, "unknown plugin");
+    };
+    let has_view = session.perms.contains(&mlca_protocol::WorkspacePerm::View);
+    let shares_workspace = plugin_workspaces
+        .iter()
+        .any(|ws| session.allowed_workspaces.iter().any(|allowed| allowed == ws));
+    if !has_view || !shares_workspace {
+        return json_error_response(
+            StatusCode::FORBIDDEN,
+            "device lacks view permission on any workspace bound to this plugin",
+        );
+    }
+
+    match provider.load_verified_view_html(&plugin_id) {
+        Ok(html) => {
+            let mut resp = (StatusCode::OK, html).into_response();
+            let h = resp.headers_mut();
+            h.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            );
+            h.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store, max-age=0"),
+            );
+            h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+            h.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            h.insert(
+                header::X_FRAME_OPTIONS,
+                HeaderValue::from_static("SAMEORIGIN"),
+            );
+            h.insert(
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            );
+            h.insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(provider.http_csp_header()),
+            );
+            resp
+        }
+        Err(PluginViewError::NotFound(msg) | PluginViewError::ViewNotDeclared(msg)) => {
+            json_error_response(StatusCode::NOT_FOUND, &msg)
+        }
+        Err(PluginViewError::IntegrityFailed(msg)) => {
+            json_error_response(StatusCode::CONFLICT, &msg)
+        }
+    }
+}
+
 fn extract_ws_ticket_from_subprotocols(headers: &HeaderMap) -> Option<String> {
     let mut has_mlca_v1 = false;
     let mut ticket: Option<String> = None;
@@ -872,6 +983,7 @@ allowed_workspaces = ["mlca-main"]
             webauthn,
             assets: Arc::new(StaticAssetStore::new()),
             ws_handler: Arc::new(NoopWsHandler),
+            plugin_views: None,
         });
         let router = build_router(Arc::clone(&state));
         (router, state, mock_ts, dir)

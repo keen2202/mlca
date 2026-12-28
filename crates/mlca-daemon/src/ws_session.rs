@@ -6,17 +6,19 @@ use mlca_authn_web::TailscaleClient;
 use mlca_authz::{
     now_unix_ms, ActiveConnectionGuard, AuthzError, ConnectionControlEvent, UnifiedAuthRegistry,
 };
+use mlca_plugin_sandbox::{ExternalPluginHost, PluginHostError};
 use mlca_protocol::rpc::error_codes;
 use mlca_protocol::{
     AuthExpiringSoonParams, AuthSessionUpdatedParams, CatalogListResult, ExitNodeWarning,
     InputAckStatus, JsonRpcError, JsonRpcId, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    MlcaConfig, OkResult, SessionAcquireWriteParams, SessionAcquireWriteResult,
-    SessionAttachParams, SessionAttachResult, SessionCloseParams, SessionClosedParams,
-    SessionCreateParams, SessionCreateResult, SessionDetachParams, SessionDetachedParams,
-    SessionListResult, SessionReleaseWriteParams, SessionResizeParams, SessionResizeResult,
-    TranscriptListParams, TranscriptListResult, TranscriptReadParams, WindowCaptureParams,
-    WindowClickParams, WindowClipboardParams, WindowStatusParams, WindowStatusResult, WireFrame,
-    WorkspacePerm, WS_CLOSE_DEVICE_REVOKED, WS_CLOSE_PROTOCOL_VIOLATION, WS_CLOSE_SESSION_EXPIRED,
+    MlcaConfig, OkResult, PluginListParams, PluginListResult, PluginRunParams,
+    SessionAcquireWriteParams, SessionAcquireWriteResult, SessionAttachParams, SessionAttachResult,
+    SessionCloseParams, SessionClosedParams, SessionCreateParams, SessionCreateResult,
+    SessionDetachParams, SessionDetachedParams, SessionListResult, SessionReleaseWriteParams,
+    SessionResizeParams, SessionResizeResult, TranscriptListParams, TranscriptListResult,
+    TranscriptReadParams, WindowCaptureParams, WindowClickParams, WindowClipboardParams,
+    WindowStatusParams, WindowStatusResult, WireFrame, WorkspacePerm, WS_CLOSE_DEVICE_REVOKED,
+    WS_CLOSE_PROTOCOL_VIOLATION, WS_CLOSE_SESSION_EXPIRED,
 };
 use mlca_pty::{SessionError, SessionEvent, SessionManager};
 use mlca_stream_single_window::{SingleWindowController, WindowStreamError};
@@ -40,6 +42,8 @@ pub struct MlcaWsHandler {
     pub transcript_adapter: Option<Arc<ReadonlyTranscriptAdapter>>,
     /// `None` when `extensions.single_window_preview = false` (cold zero-overhead default).
     pub window_controller: Option<Arc<SingleWindowController>>,
+    /// `None` when `extensions.external_third_party_plugins = false` (cold zero-overhead default).
+    pub plugin_host: Option<Arc<ExternalPluginHost>>,
 }
 
 impl WsUpgradeHandler for MlcaWsHandler {
@@ -50,6 +54,7 @@ impl WsUpgradeHandler for MlcaWsHandler {
         let session_manager = Arc::clone(&self.session_manager);
         let transcript_adapter = self.transcript_adapter.clone();
         let window_controller = self.window_controller.clone();
+        let plugin_host = self.plugin_host.clone();
 
         Box::pin(async move {
             run_ws_connection(
@@ -59,6 +64,7 @@ impl WsUpgradeHandler for MlcaWsHandler {
                 session_manager,
                 transcript_adapter,
                 window_controller,
+                plugin_host,
                 conn,
                 socket,
             )
@@ -67,6 +73,7 @@ impl WsUpgradeHandler for MlcaWsHandler {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_ws_connection(
     config: Arc<MlcaConfig>,
     auth_registry: Arc<UnifiedAuthRegistry>,
@@ -74,6 +81,7 @@ async fn run_ws_connection(
     session_manager: Arc<SessionManager>,
     transcript_adapter: Option<Arc<ReadonlyTranscriptAdapter>>,
     window_controller: Option<Arc<SingleWindowController>>,
+    plugin_host: Option<Arc<ExternalPluginHost>>,
     mut conn: ActiveConnectionGuard,
     socket: WebSocket,
 ) {
@@ -380,7 +388,8 @@ async fn run_ws_connection(
                                     &tailscale,
                                     &session_manager,
                                     transcript_adapter.as_deref(),
-                                    window_controller.as_deref(),
+                                    window_controller.as_ref(),
+                                    plugin_host.as_ref(),
                                     conn_id,
                                     sid_hash,
                                     &device_id,
@@ -446,7 +455,8 @@ async fn handle_rpc_json(
     tailscale: &Arc<dyn TailscaleClient>,
     session_manager: &Arc<SessionManager>,
     transcript_adapter: Option<&ReadonlyTranscriptAdapter>,
-    window_controller: Option<&SingleWindowController>,
+    window_controller: Option<&Arc<SingleWindowController>>,
+    plugin_host: Option<&Arc<ExternalPluginHost>>,
     conn_id: u64,
     sid_hash: mlca_authz::SessionIdHash,
     device_id: &str,
@@ -917,13 +927,23 @@ async fn handle_rpc_json(
                     &params.workspace_id,
                     WorkspacePerm::View,
                 ) {
-                    Ok(_) => match wc.remote_capture_frame(&params.workspace_id) {
-                        Ok(chunk) => {
-                            let _ = out_tx.send(chunk.binary_frame);
-                            Ok(serde_json::to_value(chunk.rpc_result).unwrap_or_default())
+                    Ok(_) => {
+                        let wc = Arc::clone(wc);
+                        let ws_id = params.workspace_id;
+                        match tokio::task::spawn_blocking(move || wc.remote_capture_frame(&ws_id))
+                            .await
+                        {
+                            Ok(Ok(chunk)) => {
+                                let _ = out_tx.send(chunk.binary_frame);
+                                Ok(serde_json::to_value(chunk.rpc_result).unwrap_or_default())
+                            }
+                            Ok(Err(e)) => Err(map_window_error(e)),
+                            Err(e) => Err(JsonRpcError::new(
+                                error_codes::INTERNAL_ERROR,
+                                format!("window capture worker failed: {e}"),
+                            )),
                         }
-                        Err(e) => Err(map_window_error(e)),
-                    },
+                    }
                     Err(e) => Err(map_authz_error(e)),
                 },
                 Err(e) => Err(JsonRpcError::new(
@@ -986,20 +1006,126 @@ async fn handle_rpc_json(
                     &params.workspace_id,
                     WorkspacePerm::Write,
                 ) {
-                    Ok(_) => match wc.remote_deliver_click(
-                        &params.workspace_id,
-                        params.rel_x,
-                        params.rel_y,
-                        params.button,
-                    ) {
-                        Ok(()) => Ok(serde_json::to_value(OkResult { ok: true }).unwrap_or_default()),
-                        Err(e) => Err(map_window_error(e)),
-                    },
+                    Ok(_) => {
+                        let wc = Arc::clone(wc);
+                        match tokio::task::spawn_blocking(move || {
+                            wc.remote_deliver_click(
+                                &params.workspace_id,
+                                params.rel_x,
+                                params.rel_y,
+                                params.button,
+                            )
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => {
+                                Ok(serde_json::to_value(OkResult { ok: true }).unwrap_or_default())
+                            }
+                            Ok(Err(e)) => Err(map_window_error(e)),
+                            Err(e) => Err(JsonRpcError::new(
+                                error_codes::INTERNAL_ERROR,
+                                format!("window click worker failed: {e}"),
+                            )),
+                        }
+                    }
                     Err(e) => Err(map_authz_error(e)),
                 },
                 Err(e) => Err(JsonRpcError::new(
                     error_codes::INVALID_PARAMS,
                     format!("invalid window.click params: {e}"),
+                )),
+            }
+        }
+        "plugin.list" => {
+            let Some(host) = plugin_host else {
+                return (
+                    Some(encode_rpc_err(
+                        req.id,
+                        JsonRpcError::with_code_tag(
+                            error_codes::EXTENSION_DISABLED,
+                            "E_EXTENSION_DISABLED",
+                            "external_third_party_plugins is disabled",
+                        ),
+                    )),
+                    false,
+                );
+            };
+            match serde_json::from_value::<PluginListParams>(req.params) {
+                Ok(params) => match auth_registry.authorize_workspace(
+                    sid_hash,
+                    device_id,
+                    &params.workspace_id,
+                    WorkspacePerm::View,
+                ) {
+                    Ok(_) => {
+                        let plugins = host.list_for_workspace(&params.workspace_id);
+                        Ok(serde_json::to_value(PluginListResult {
+                            workspace_id: params.workspace_id,
+                            plugins,
+                        })
+                        .unwrap_or_default())
+                    }
+                    Err(e) => Err(map_authz_error(e)),
+                },
+                Err(e) => Err(JsonRpcError::new(
+                    error_codes::INVALID_PARAMS,
+                    format!("invalid plugin.list params: {e}"),
+                )),
+            }
+        }
+        "plugin.run" => {
+            let Some(host) = plugin_host else {
+                return (
+                    Some(encode_rpc_err(
+                        req.id,
+                        JsonRpcError::with_code_tag(
+                            error_codes::EXTENSION_DISABLED,
+                            "E_EXTENSION_DISABLED",
+                            "external_third_party_plugins is disabled",
+                        ),
+                    )),
+                    false,
+                );
+            };
+            match serde_json::from_value::<PluginRunParams>(req.params) {
+                Ok(params) => match auth_registry.authorize_workspace(
+                    sid_hash,
+                    device_id,
+                    &params.workspace_id,
+                    WorkspacePerm::View,
+                ) {
+                    Ok(_) => match config.workspace(&params.workspace_id).cloned() {
+                        Some(ws) => {
+                            let host = Arc::clone(host);
+                            let plugin_id = params.plugin_id;
+                            let action = params.action;
+                            let input = params.input;
+                            match tokio::task::spawn_blocking(move || {
+                                host.invoke_plugin(&ws, &plugin_id, action.as_deref(), input)
+                            })
+                            .await
+                            {
+                                Ok(Ok(chunk)) => {
+                                    let _ = out_tx.send(chunk.binary_frame);
+                                    Ok(serde_json::to_value(chunk.rpc_result).unwrap_or_default())
+                                }
+                                Ok(Err(e)) => Err(map_plugin_error(e)),
+                                Err(e) => Err(JsonRpcError::new(
+                                    error_codes::INTERNAL_ERROR,
+                                    format!("plugin sandbox worker panicked: {e}"),
+                                )),
+                            }
+                        }
+                        None => Err(JsonRpcError::new(
+                            error_codes::CATALOG_NOT_FOUND,
+                            "workspace not found",
+                        )),
+                    },
+                    Err(e) => Err(map_authz_error(e)),
+                },
+                Err(e) => Err(JsonRpcError::new(
+                    error_codes::INVALID_PARAMS,
+                    format!("invalid plugin.run params: {e}"),
                 )),
             }
         }
@@ -1044,6 +1170,7 @@ fn build_catalog_list_result(
         readonly_transcript_enabled: config.extensions.readonly_transcript_adapter,
         single_window_preview_enabled: config.extensions.single_window_preview,
         dsh_web_origin,
+        external_plugins_enabled: config.extensions.external_third_party_plugins,
     }
 }
 
@@ -1158,5 +1285,33 @@ fn map_window_error(err: WindowStreamError) -> JsonRpcError {
         WindowStreamError::Backend(_) => {
             JsonRpcError::new(error_codes::INTERNAL_ERROR, err.to_string())
         }
+    }
+}
+
+fn map_plugin_error(err: PluginHostError) -> JsonRpcError {
+    match err {
+        PluginHostError::KernelSandboxUnavailable => JsonRpcError::with_code_tag(
+            error_codes::PLUGIN_SANDBOX_UNAVAILABLE,
+            "E_PLUGIN_SANDBOX_UNAVAILABLE",
+            err.to_string(),
+        ),
+        PluginHostError::NotFound(_) | PluginHostError::ViewNotDeclared(_) => {
+            JsonRpcError::new(error_codes::PLUGIN_NOT_FOUND, err.to_string())
+        }
+        PluginHostError::IntegrityFailed { .. } => JsonRpcError::with_code_tag(
+            error_codes::PLUGIN_INTEGRITY_FAILED,
+            "E_PLUGIN_INTEGRITY_FAILED",
+            err.to_string(),
+        ),
+        PluginHostError::UnsupportedWorkspaceKind(_)
+        | PluginHostError::InvalidPlugin { .. }
+        | PluginHostError::InvalidInput(_) => {
+            JsonRpcError::new(error_codes::INVALID_PARAMS, err.to_string())
+        }
+        PluginHostError::Execution(_) => JsonRpcError::with_code_tag(
+            error_codes::PLUGIN_EXECUTION_FAILED,
+            "E_PLUGIN_EXECUTION_FAILED",
+            err.to_string(),
+        ),
     }
 }

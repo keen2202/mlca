@@ -81,13 +81,19 @@ flowchart TB
 
 ---
 
-## 5. 准入门槛三详设：开放第三方外部插件前的 OS 沙箱实测门槛
+## 5. 准入门槛三详设：第三方外部插件的 OS 沙箱执行宿主与双检规范
 
-在考虑支持第三方独立进程插件之前，已在 `modules-staged/plugin-sandbox` 落地目标操作系统内核级强制访问控制底座与自动化逃逸拦截测试（`external_third_party_plugins` 出厂保持硬门禁锁定拒绝启用；未在对应平台上 100% 实测通过前，该平台不得提供外部插件加载入口）：
+在 `modules-staged/plugin-sandbox` 已落地跨平台内核级强制访问控制、外部插件清单（`plugin.toml`）、SHA-256 双检防 TOCTOU 与无状态单次执行宿主（出厂默认 `extensions.external_third_party_plugins = false`，冷态零开销；开启时 `mlca start` 强制调用平台内核沙箱探针，Linux `x86_64` 验证 Landlock+Seccomp、Windows 验证 0 能力 `AppContainer`+`JobObject`、macOS 预留 Seatbelt 接口保持 fail-closed 拒启）：
 
 | 隔离维度 | 各平台内核级强制机制要求 | 必须通过的恶意插件模拟实测判据 |
 | :--- | :--- | :--- |
-| **1. 文件系统隔离** | • **Linux**：`Landlock LSM` 或最小只读挂载命名空间（`CLONE_NEWNS` + `pivot_root`）<br>• **macOS**：系统级 Sandbox Profile 限制文件访问路径<br>• **Windows**：`AppContainer` / Low-Integrity Restricted Token | 模拟插件不走宿主 RPC，直接调用系统 `open()` 尝试读取 `~/.ssh/id_rsa`、工具凭证文件、遍历家目录或向工作区写文件，**被操作系统内核直接返回权限拒绝（`EACCES` / `ACCESS_DENIED`）**。 |
-| **2. 网络访问隔离** | • **Linux**：`unshare(CLONE_NEWNET)` 空网络命名空间（仅保留与宿主通信的继承匿名管道）<br>• **macOS / Windows**：沙箱策略剥夺全部网络 Socket 与出站/环回连接权限 | 模拟插件直接调用 `socket()` + `connect()` 外联公网地址或连接宿主机本地 `127.0.0.1` 端口，**被操作系统内核直接阻断**。 |
-| **3. 子进程与逃逸隔离** | • **Linux**：`PR_SET_NO_NEW_PRIVS` + `seccomp-bpf` + `cgroup` / `PR_SET_PDEATHSIG`<br>• **Windows**：`Job Object` 限制 `JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 1` 与 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` | 模拟插件尝试 `fork()/exec()` 派生子进程、`ptrace` 调试其他进程，或宿主强退时制造孤儿进程，**被内核直接拦截或随 Job 关闭 100% 同步终止**。 |
-| **4. 前端同源隔离** | 任何第三方自定义前端视图置于无 `allow-same-origin` 的 `<iframe sandbox="allow-scripts">` 或独立受限 Origin，并施加 `CSP: default-src 'none'` | 实测无法读取 MLCA 主页面的 Cookie / WebAuthn 状态、无法读取终端 DOM 文本、无法使用 `fetch`/`WebSocket` 外联。 |
+| **1. 文件系统隔离** | • **Linux**：`Landlock LSM`（ABI v1–v7）仅对显式只读白名单授予 `READ/EXEC`（零写权限）<br>• **Windows**：0 能力 `AppContainer`（`CreateAppContainerProfile` + `SECURITY_CAPABILITIES`）仅对白名单路径授予临时只读 ACL 并在运行后撤回<br>• **macOS**：预留 Seatbelt 接口，实测前保持 fail-closed | 模拟插件不走宿主 RPC，直接调用系统 `open()` 尝试读取 `~/.ssh/id_rsa`、工作区内 `.env`、遍历家目录或向工作区写文件，**被操作系统内核直接返回权限拒绝（`EACCES` / `ACCESS_DENIED`）**。 |
+| **2. 网络访问隔离** | • **Linux**：`seccomp-bpf` 阻断全部 `socket`/`connect`/`bind`/`sendto` + Landlock ABI v4+ 零端口 TCP 禁令 + best-effort `unshare(CLONE_NEWNET)`<br>• **Windows**：0 能力 `AppContainer` 内核令牌剥夺全部互联网与私网连接能力<br>• **macOS**：预留 fail-closed | 模拟插件直接调用 `socket()` + `connect()` 外联公网地址或连接宿主机本地 `127.0.0.1` 端口，**被操作系统内核直接阻断**。 |
+| **3. 子进程与逃逸隔离** | • **Linux**：`PR_SET_NO_NEW_PRIVS` + `seccomp-bpf`（拦截 `fork`/`vfork`/非线程 `clone`/`ptrace`）+ `PR_SET_PDEATHSIG(SIGKILL)` + `RLIMIT_CORE=0`<br>• **Windows**：`Job Object` 限制 `JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 1`、`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 与 UI/剪贴板限制 | 模拟插件尝试 `fork()/exec()` 派生子进程、`ptrace` 调试其他进程，或宿主强退时制造孤儿进程，**被内核直接拦截或随 Job 关闭 100% 同步终止**。 |
+| **4. 前端同源隔离** | Surface B 路由 `GET /v1/plugins/:id/view` 校验会话与工作区 `view` 权限、复核 `view_html` SHA-256，返回强制响应头 `Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'; sandbox allow-scripts` 与 `Cache-Control: no-store`，前端挂载于无 `allow-same-origin` 的 `<iframe sandbox="allow-scripts">` 并仅以单向 `postMessage` 注入只读结果 | 实测无法读取 MLCA 主页面的 Cookie / WebAuthn 状态、无法读取终端 DOM 文本、无法使用 `fetch`/`WebSocket` 外联，且主页面忽略来自 iframe 的所有反向消息。 |
+
+### 5.1 外部插件预登记与双检防 TOCTOU 规则
+
+1. **宿主机 `config.toml` 显式预登记与哈希钉扎**：不支持目录自动发现；每个插件须在 `[[plugins]]` 中声明 `id`、`manifest_path`、`binary_sha256`（64 位小写十六进制）、可选 `view_html_sha256` 以及严格限定为 `kind = "local"` 的 `allowed_workspaces`（拒绝绑定 `wsl2`）。
+2. **启动期 + 调用前双检防 TOCTOU**：守护进程启动时及每次 `plugin.run` / `GET /v1/plugins/:id/view` 前均重新 `canonicalize()` 路径边界并以常量时间复核 SHA-256；若磁盘文件被篡改，立即返回 `E_PLUGIN_INTEGRITY_FAILED` / `HTTP 409`。
+3. **只读子路径叠加凭证黑名单**：`plugin.toml` 声明的 `readonly_subpaths` 须为相对路径，每次调用前均 `canonicalize()` 确认位于工作区根内并过滤 `.ssh`、`.env*`、`*credential*`、`*auth*.json`、`config.toml`、`devices.json`、`*.pem`/`*.key` 等敏感目标。

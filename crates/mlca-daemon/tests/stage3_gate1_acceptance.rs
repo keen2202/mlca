@@ -427,19 +427,18 @@ allowed_workspaces = ["ws-default"]
         ws_dir.display()
     );
 
-    // Gate-2A without separate-origin `[dsh_web]` config and Gate-3 `external_third_party_plugins` MUST be rejected.
+    // Gate-2A without separate-origin `[dsh_web]` config and Gate-3 `external_third_party_plugins`
+    // without pre-registered SHA-256 pinned `[[plugins]]` MUST be rejected.
     let gate2_incomplete = format!("{base_toml}\n[extensions]\ndsh_official_web_forward = true\n");
     assert!(matches!(
         MlcaConfig::parse_and_validate(&gate2_incomplete),
         Err(ConfigError::InvalidValue { field, .. }) if field == "dsh_web.listen_port"
     ));
-    let gate3_ext = format!("{base_toml}\n[extensions]\nexternal_third_party_plugins = true\n");
-    assert_eq!(
-        MlcaConfig::parse_and_validate(&gate3_ext),
-        Err(ConfigError::Stage1ExtensionDisallowed(
-            "external_third_party_plugins"
-        ))
-    );
+    let gate3_incomplete = format!("{base_toml}\n[extensions]\nexternal_third_party_plugins = true\n");
+    assert!(matches!(
+        MlcaConfig::parse_and_validate(&gate3_incomplete),
+        Err(ConfigError::InvalidValue { field, .. }) if field == "plugins"
+    ));
 
     // Default config: zero status_notifier runtime allocated and transcript RPCs disabled.
     let harness = start_stage3_harness(tmp, &pki, &base_toml).await;

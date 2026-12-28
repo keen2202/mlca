@@ -6,11 +6,15 @@ import { Terminal } from "@xterm/xterm";
 import { MlcaClient } from "./client";
 import {
   canManageSession,
+  canShowWindowClick,
+  canShowWindowClipboard,
   canSubmitCreateSession,
+  computeNormalizedWindowCoords,
   computePinchedFontSize,
   computeReconnectDelayMs,
   countBackgroundAttentionSessions,
   filterToolsForWorkspace,
+  formatPluginOutput,
   getManageableWorkspaces,
   sessionSwitcherSignature,
   shouldPreserveWriterReady,
@@ -19,8 +23,12 @@ import {
   CatalogListResult,
   InputAckStatus,
   InputMode,
+  PluginSummary,
   SessionSummary,
   TranscriptEntry,
+  WindowCaptureResult,
+  WindowClickButton,
+  WindowGrantSummary,
   WS_CLOSE_DEVICE_REVOKED,
   WS_CLOSE_SESSION_EXPIRED,
 } from "./protocol";
@@ -65,6 +73,34 @@ interface AppState {
   transcriptNextOffset: number;
   transcriptEof: boolean;
   transcriptBusy: boolean;
+  // Gate-2B Single-Window Preview modal state (in-memory only, Blob URLs revoked on wipe)
+  showWindowModal: boolean;
+  windowWorkspaceId: string;
+  windowGrant: WindowGrantSummary | null;
+  windowFrameUrl: string | null;
+  windowFrameMeta: WindowCaptureResult | null;
+  windowAutoPoll: boolean;
+  windowBusy: boolean;
+  windowClickArmed: boolean;
+  windowClickButton: WindowClickButton;
+  windowHoverCoords: { relX: number; relY: number } | null;
+  windowClipboardText: string;
+  windowMessage: string | null;
+  // Gate-3 Sandboxed External Plugin modal state (in-memory only, zero allow-same-origin iframe)
+  showPluginModal: boolean;
+  pluginWorkspaceId: string;
+  pluginList: PluginSummary[];
+  selectedPluginId: string;
+  pluginAction: string;
+  pluginInputJson: string;
+  pluginBusy: boolean;
+  pluginOutputText: string;
+  pluginContentType: string;
+  pluginExitCode: number | null;
+  pluginTruncated: boolean;
+  pluginViewMode: "card" | "iframe";
+  pluginViewHtml: string | null;
+  pluginError: string | null;
   privacyHidden: boolean;
 }
 
@@ -93,6 +129,32 @@ const state: AppState = {
   transcriptNextOffset: 0,
   transcriptEof: true,
   transcriptBusy: false,
+  showWindowModal: false,
+  windowWorkspaceId: "",
+  windowGrant: null,
+  windowFrameUrl: null,
+  windowFrameMeta: null,
+  windowAutoPoll: false,
+  windowBusy: false,
+  windowClickArmed: false,
+  windowClickButton: "left",
+  windowHoverCoords: null,
+  windowClipboardText: "",
+  windowMessage: null,
+  showPluginModal: false,
+  pluginWorkspaceId: "",
+  pluginList: [],
+  selectedPluginId: "",
+  pluginAction: "default",
+  pluginInputJson: "{}",
+  pluginBusy: false,
+  pluginOutputText: "",
+  pluginContentType: "text/plain; charset=utf-8",
+  pluginExitCode: null,
+  pluginTruncated: false,
+  pluginViewMode: "card",
+  pluginViewHtml: null,
+  pluginError: null,
   privacyHidden: false,
 };
 
@@ -102,6 +164,7 @@ let consoleMounted = false;
 let windowResizeHandler: (() => void) | null = null;
 let visualViewportHandler: (() => void) | null = null;
 let bgClearTimer: number | null = null;
+let windowPollTimer: number | null = null;
 let reconnectTimer: number | null = null;
 let reconnectAttempts = 0;
 let bgIdleDisconnected = false;
@@ -130,8 +193,43 @@ function cancelReconnectTimer(): void {
   }
 }
 
+function stopWindowPoll(): void {
+  if (windowPollTimer !== null) {
+    window.clearInterval(windowPollTimer);
+    windowPollTimer = null;
+  }
+}
+
+function revokeWindowFrameUrl(): void {
+  if (state.windowFrameUrl) {
+    URL.revokeObjectURL(state.windowFrameUrl);
+    state.windowFrameUrl = null;
+  }
+}
+
+function wipeExtensionModalsMemory(): void {
+  stopWindowPoll();
+  revokeWindowFrameUrl();
+  state.showTranscriptModal = false;
+  state.transcriptContent = "";
+  state.showWindowModal = false;
+  state.windowAutoPoll = false;
+  state.windowClickArmed = false;
+  state.windowFrameMeta = null;
+  state.windowGrant = null;
+  state.windowClipboardText = "";
+  state.windowHoverCoords = null;
+  state.windowMessage = null;
+  state.showPluginModal = false;
+  state.pluginOutputText = "";
+  state.pluginViewHtml = null;
+  state.pluginViewMode = "card";
+  state.pluginError = null;
+}
+
 function transitionToUnauthenticated(reasonMsg: string): void {
   cancelReconnectTimer();
+  wipeExtensionModalsMemory();
   reconnectAttempts = 0;
   bgIdleDisconnected = false;
   client.disconnect(true);
@@ -226,6 +324,8 @@ const client = new MlcaClient({
   onDisconnected: ({ code, permanent }) => {
     state.wsConnected = false;
     state.inFlightDraftInputId = null;
+    stopWindowPoll();
+    state.windowAutoPoll = false;
     if (code === WS_CLOSE_DEVICE_REVOKED) {
       transitionToUnauthenticated(
         "设备已被宿主机撤销（4401），已断开连接。请通过宿主机 mlca pair 重新配对。"
@@ -779,6 +879,24 @@ function updateConsoleBanners(): void {
     dshOriginBtn.style.display = hasDsh ? "inline-block" : "none";
   }
 
+  const windowPreviewBtn = document.getElementById("btn-window-preview") as HTMLButtonElement | null;
+  if (windowPreviewBtn) {
+    const showWin =
+      state.wsConnected &&
+      Boolean(state.catalog?.singleWindowPreviewEnabled) &&
+      (state.catalog?.workspaces.length ?? 0) > 0;
+    windowPreviewBtn.style.display = showWin ? "inline-block" : "none";
+  }
+
+  const sandboxPluginBtn = document.getElementById("btn-sandbox-plugins") as HTMLButtonElement | null;
+  if (sandboxPluginBtn) {
+    const showPlug =
+      state.wsConnected &&
+      Boolean(state.catalog?.externalPluginsEnabled) &&
+      (state.catalog?.workspaces.length ?? 0) > 0;
+    sandboxPluginBtn.style.display = showPlug ? "inline-block" : "none";
+  }
+
   const reconnectBtn = document.getElementById("btn-reconnect") as HTMLButtonElement | null;
   if (reconnectBtn) {
     reconnectBtn.style.display = state.wsConnected ? "none" : "inline-block";
@@ -1065,6 +1183,8 @@ function ensureConsoleMounted(): void {
         <button id="btn-new-session" style="display:none;">+ 新建会话</button>
         <button class="danger" id="btn-close-session" style="display:none;">关闭会话</button>
         <button id="btn-transcript-viewer" style="display:none;" title="只读会话日志适配器 (无 PTY 回写权限)">只读日志</button>
+        <button id="btn-window-preview" style="display:none;" title="单窗口画面预览 (需宿主机本机物理授权，只读起步)">单窗口预览</button>
+        <button id="btn-sandbox-plugins" style="display:none;" title="Gate-3 OS 内核沙箱外部插件 (无 PTY 写回 · 隔离 iframe 视图)">沙箱插件</button>
         <button id="btn-dsh-origin" style="display:none;" title="在新独立 Web Origin 标签页打开官方 DSH Web (不代替 DSH 桌面端会话)">DSH Web ↗</button>
         <button id="btn-font-dec" title="缩小字号">A-</button>
         <button id="btn-font-inc" title="放大字号">A+</button>
@@ -1132,6 +1252,14 @@ function ensureConsoleMounted(): void {
     void openTranscriptModal();
   });
 
+  document.getElementById("btn-window-preview")?.addEventListener("click", () => {
+    void openWindowModal();
+  });
+
+  document.getElementById("btn-sandbox-plugins")?.addEventListener("click", () => {
+    void openPluginModal();
+  });
+
   document.getElementById("btn-dsh-origin")?.addEventListener("click", () => {
     const originUrl = state.catalog?.dshWebOrigin;
     if (originUrl && originUrl.startsWith("https://")) {
@@ -1167,6 +1295,7 @@ function ensureConsoleMounted(): void {
 
   document.getElementById("btn-logout")?.addEventListener("click", async () => {
     cancelReconnectTimer();
+    wipeExtensionModalsMemory();
     reconnectAttempts = 0;
     bgIdleDisconnected = false;
     client.disconnect(true);
@@ -1374,9 +1503,570 @@ function renderTranscriptModal(slot: HTMLElement): void {
   });
 }
 
+async function openWindowModal(): Promise<void> {
+  const workspaces = state.catalog?.workspaces ?? [];
+  if (!client.isConnected || !state.catalog?.singleWindowPreviewEnabled || workspaces.length === 0) {
+    return;
+  }
+  stopWindowPoll();
+  state.showCreateModal = false;
+  state.showTranscriptModal = false;
+  state.showPluginModal = false;
+  state.showWindowModal = true;
+  state.windowAutoPoll = false;
+  state.windowClickArmed = false;
+  state.windowHoverCoords = null;
+  state.windowMessage = null;
+  state.windowWorkspaceId =
+    activeSession()?.workspaceId ?? state.windowWorkspaceId ?? workspaces[0].workspaceId;
+  if (!workspaces.some((w) => w.workspaceId === state.windowWorkspaceId)) {
+    state.windowWorkspaceId = workspaces[0].workspaceId;
+  }
+  renderModalSlot();
+  await refreshWindowStatusAndCapture(state.windowWorkspaceId);
+}
+
+async function refreshWindowStatusAndCapture(workspaceId: string): Promise<void> {
+  if (!client.isConnected || !workspaceId) return;
+  state.windowWorkspaceId = workspaceId;
+  state.windowBusy = true;
+  state.windowMessage = null;
+  renderModalSlot();
+  try {
+    const statusRes = await client.windowStatus(workspaceId);
+    state.windowGrant = statusRes.activeGrant;
+    if (!statusRes.activeGrant) {
+      stopWindowPoll();
+      state.windowAutoPoll = false;
+      state.windowClickArmed = false;
+      revokeWindowFrameUrl();
+      state.windowFrameMeta = null;
+      state.windowBusy = false;
+      renderModalSlot();
+      return;
+    }
+    if (!canShowWindowClick(state.catalog, state.windowGrant)) {
+      state.windowClickArmed = false;
+    }
+    await captureSingleWindowFrame();
+  } catch (err) {
+    state.windowBusy = false;
+    state.windowMessage = `查询单窗口状态失败: ${err instanceof Error ? err.message : String(err)}`;
+    renderModalSlot();
+  }
+}
+
+async function captureSingleWindowFrame(): Promise<void> {
+  if (!client.isConnected || !state.windowWorkspaceId || !state.windowGrant) {
+    return;
+  }
+  state.windowBusy = true;
+  try {
+    const { meta, payload } = await client.windowCapture(state.windowWorkspaceId);
+    const copy = new Uint8Array(payload.byteLength);
+    copy.set(payload);
+    const blob = new Blob([copy], { type: meta.mimeType || "image/png" });
+    const nextUrl = URL.createObjectURL(blob);
+    revokeWindowFrameUrl();
+    state.windowFrameUrl = nextUrl;
+    state.windowFrameMeta = meta;
+    state.windowMessage = null;
+  } catch (err) {
+    state.windowMessage = `抓取单窗口画面失败: ${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    state.windowBusy = false;
+    if (state.showWindowModal) {
+      renderModalSlot();
+    } else {
+      revokeWindowFrameUrl();
+    }
+  }
+}
+
+function syncWindowPollTimer(): void {
+  stopWindowPoll();
+  if (
+    state.showWindowModal &&
+    state.windowAutoPoll &&
+    state.windowGrant &&
+    state.wsConnected &&
+    !document.hidden
+  ) {
+    windowPollTimer = window.setInterval(() => {
+      if (!state.windowBusy && state.showWindowModal && state.wsConnected && !document.hidden) {
+        void captureSingleWindowFrame();
+      }
+    }, 1000);
+  }
+}
+
+function renderWindowModal(slot: HTMLElement): void {
+  const workspaces = state.catalog?.workspaces ?? [];
+  const wsOpts = workspaces
+    .map((w) => {
+      const sel = w.workspaceId === state.windowWorkspaceId ? "selected" : "";
+      return `<option value="${escapeHtml(w.workspaceId)}" ${sel}>${escapeHtml(w.displayName)}</option>`;
+    })
+    .join("");
+  const g = state.windowGrant;
+  const allowClipUi = canShowWindowClipboard(state.catalog, g);
+  const allowClickUi = canShowWindowClick(state.catalog, g);
+  const hoverLabel = state.windowHoverCoords
+    ? `rel=(${state.windowHoverCoords.relX.toFixed(4)}, ${state.windowHoverCoords.relY.toFixed(4)})`
+    : "悬停画面查看相对坐标";
+
+  slot.innerHTML = `
+    <div class="modal-backdrop">
+      <div class="modal-card xlarge">
+        <h2 style="font-size:16px;margin:0 0 8px 0;">单窗口画面预览（Gate-2B · 宿主机本机三级物理授权）</h2>
+        <p style="font-size:12px;color:var(--muted);margin:0 0 10px 0;">
+          远程端无法静默开启抓屏；仅允许查看宿主机物理桌面已选定的单个非全屏窗口，画面不写入浏览器持久化存储。
+        </p>
+
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px;">
+          <select id="win-ws-select" aria-label="单窗口工作区">${wsOpts}</select>
+          <button id="btn-win-refresh" ${!g || state.windowBusy ? "disabled" : ""}>${state.windowBusy ? "抓取中…" : "刷新画面"}</button>
+          <label class="checkbox-row" style="margin-top:0;font-size:12px;">
+            <input type="checkbox" id="chk-win-poll" ${state.windowAutoPoll ? "checked" : ""} ${!g ? "disabled" : ""} />
+            <span>低频轮询 (1 FPS，切后台自动暂停)</span>
+          </label>
+        </div>
+
+        ${
+          !g
+            ? `<div class="window-action-box">
+                <div style="font-size:13px;">当前工作区尚无宿主机本机单窗口授权。</div>
+                <div style="font-size:12px;color:var(--muted);">
+                  请在宿主机本地终端执行以下命令当面选定单个窗口并完成物理同意确认：
+                </div>
+                <pre class="readonly-pre">mlca window list\nmlca window grant --interactive --workspace ${escapeHtml(state.windowWorkspaceId)}</pre>
+              </div>`
+            : `
+              <div class="window-meta-row">
+                <span class="pill">窗口: ${escapeHtml(g.windowTitle)} (${escapeHtml(g.windowId)})</span>
+                <span class="pill">真实客户区: ${g.width}×${g.height}</span>
+                ${
+                  state.windowFrameMeta
+                    ? `<span class="pill">预览帧: ${state.windowFrameMeta.width}×${state.windowFrameMeta.height} (${(state.windowFrameMeta.byteLen / 1024).toFixed(1)} KiB ${escapeHtml(state.windowFrameMeta.mimeType)})</span>`
+                    : ""
+                }
+                <span class="pill">Step 2 剪贴板: ${g.allowClipboard ? "已本机开启" : "关闭"}</span>
+                <span class="pill">Step 3 相对点击: ${g.allowClick ? "已本机开启" : "关闭"}</span>
+              </div>
+
+              <div class="window-stage">
+                ${
+                  state.windowFrameUrl
+                    ? `<img id="win-preview-img" src="${state.windowFrameUrl}" alt="单窗口只读预览" class="${state.windowClickArmed && allowClickUi ? "click-armed" : ""}" />`
+                    : `<span style="color:var(--muted);font-size:13px;">${state.windowBusy ? "正在通过 0x20 通道抓取 PNG 画面…" : "暂无预览帧"}</span>`
+                }
+              </div>
+
+              ${
+                allowClipUi
+                  ? `<div class="window-action-box">
+                      <div style="font-size:12px;color:var(--muted);">Step 2 受控剪贴板投递（仅写入宿主机系统剪贴板，绝不自动发送 Ctrl+V）：</div>
+                      <div class="window-clipboard-row">
+                        <input type="text" id="win-clipboard-input" placeholder="输入待写入宿主机剪贴板的纯文本…" value="${escapeHtml(state.windowClipboardText)}" />
+                        <button id="btn-win-clipboard">写入剪贴板</button>
+                      </div>
+                    </div>`
+                  : ""
+              }
+
+              ${
+                allowClickUi
+                  ? `<div class="window-action-box">
+                      <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;font-size:12px;">
+                        <label class="checkbox-row" style="margin-top:0;">
+                          <input type="checkbox" id="chk-win-arm-click" ${state.windowClickArmed ? "checked" : ""} />
+                          <span>启用窗口内相对坐标点击（高危开关，默认关闭；遮挡时宿主机自动拒绝点击）</span>
+                        </label>
+                        <select id="win-click-button" aria-label="鼠标按键">
+                          <option value="left" ${state.windowClickButton === "left" ? "selected" : ""}>左键</option>
+                          <option value="right" ${state.windowClickButton === "right" ? "selected" : ""}>右键</option>
+                          <option value="middle" ${state.windowClickButton === "middle" ? "selected" : ""}>中键</option>
+                        </select>
+                        <span id="win-hover-label" style="color:var(--muted);">${hoverLabel}</span>
+                      </div>
+                    </div>`
+                  : ""
+              }
+            `
+        }
+
+        ${state.windowMessage ? `<div class="error-text">${escapeHtml(state.windowMessage)}</div>` : ""}
+
+        <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px;">
+          <button class="primary" id="btn-win-close">关闭预览</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const wsSel = document.getElementById("win-ws-select") as HTMLSelectElement | null;
+  wsSel?.addEventListener("change", () => {
+    stopWindowPoll();
+    state.windowAutoPoll = false;
+    state.windowClickArmed = false;
+    void refreshWindowStatusAndCapture(wsSel.value);
+  });
+
+  document.getElementById("btn-win-refresh")?.addEventListener("click", () => {
+    void refreshWindowStatusAndCapture(state.windowWorkspaceId);
+  });
+
+  const pollChk = document.getElementById("chk-win-poll") as HTMLInputElement | null;
+  pollChk?.addEventListener("change", () => {
+    state.windowAutoPoll = Boolean(pollChk.checked);
+    syncWindowPollTimer();
+  });
+
+  const clipInput = document.getElementById("win-clipboard-input") as HTMLInputElement | null;
+  clipInput?.addEventListener("input", () => {
+    state.windowClipboardText = clipInput.value;
+  });
+  document.getElementById("btn-win-clipboard")?.addEventListener("click", async () => {
+    const txt = state.windowClipboardText;
+    if (!txt) return;
+    try {
+      await client.windowClipboard(state.windowWorkspaceId, txt);
+      state.windowClipboardText = "";
+      state.windowMessage = "已安全写入宿主机系统剪贴板（未发送自动粘贴快捷键）";
+    } catch (err) {
+      state.windowMessage = `剪贴板投递被拒绝: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    renderModalSlot();
+  });
+
+  const armChk = document.getElementById("chk-win-arm-click") as HTMLInputElement | null;
+  armChk?.addEventListener("change", () => {
+    state.windowClickArmed = Boolean(armChk.checked);
+    renderModalSlot();
+  });
+
+  const btnSel = document.getElementById("win-click-button") as HTMLSelectElement | null;
+  btnSel?.addEventListener("change", () => {
+    state.windowClickButton = (btnSel.value as WindowClickButton) || "left";
+  });
+
+  const imgEl = document.getElementById("win-preview-img") as HTMLImageElement | null;
+  if (imgEl && allowClickUi) {
+    imgEl.addEventListener("mousemove", (ev) => {
+      const coords = computeNormalizedWindowCoords(
+        ev.clientX,
+        ev.clientY,
+        imgEl.getBoundingClientRect()
+      );
+      state.windowHoverCoords = coords;
+      const lbl = document.getElementById("win-hover-label");
+      if (lbl && coords) {
+        lbl.textContent = `rel=(${coords.relX.toFixed(4)}, ${coords.relY.toFixed(4)})`;
+      }
+    });
+    imgEl.addEventListener("click", async (ev) => {
+      if (!state.windowClickArmed) return;
+      const coords = computeNormalizedWindowCoords(
+        ev.clientX,
+        ev.clientY,
+        imgEl.getBoundingClientRect()
+      );
+      if (!coords) return;
+      try {
+        await client.windowClick(
+          state.windowWorkspaceId,
+          coords.relX,
+          coords.relY,
+          state.windowClickButton
+        );
+        state.windowMessage = `已发送相对点击 (${coords.relX.toFixed(4)}, ${coords.relY.toFixed(4)}, ${state.windowClickButton})，正在刷新画面核对…`;
+        await captureSingleWindowFrame();
+      } catch (err) {
+        state.windowMessage = `点击被宿主机安全拦截: ${err instanceof Error ? err.message : String(err)}`;
+        renderModalSlot();
+      }
+    });
+  }
+
+  document.getElementById("btn-win-close")?.addEventListener("click", () => {
+    stopWindowPoll();
+    revokeWindowFrameUrl();
+    state.showWindowModal = false;
+    state.windowAutoPoll = false;
+    state.windowClickArmed = false;
+    state.windowFrameMeta = null;
+    state.windowMessage = null;
+    renderModalSlot();
+  });
+}
+
+async function openPluginModal(): Promise<void> {
+  const workspaces = state.catalog?.workspaces ?? [];
+  if (!client.isConnected || !state.catalog?.externalPluginsEnabled || workspaces.length === 0) {
+    return;
+  }
+  stopWindowPoll();
+  state.showCreateModal = false;
+  state.showTranscriptModal = false;
+  state.showWindowModal = false;
+  state.showPluginModal = true;
+  state.pluginError = null;
+  state.pluginOutputText = "";
+  state.pluginViewHtml = null;
+  state.pluginViewMode = "card";
+  state.pluginWorkspaceId =
+    activeSession()?.workspaceId ?? state.pluginWorkspaceId ?? workspaces[0].workspaceId;
+  if (!workspaces.some((w) => w.workspaceId === state.pluginWorkspaceId)) {
+    state.pluginWorkspaceId = workspaces[0].workspaceId;
+  }
+  renderModalSlot();
+  await loadPluginsForWorkspace(state.pluginWorkspaceId);
+}
+
+async function loadPluginsForWorkspace(workspaceId: string): Promise<void> {
+  if (!client.isConnected || !workspaceId) return;
+  state.pluginWorkspaceId = workspaceId;
+  state.pluginBusy = true;
+  state.pluginError = null;
+  state.pluginList = [];
+  state.selectedPluginId = "";
+  state.pluginOutputText = "";
+  state.pluginViewHtml = null;
+  state.pluginViewMode = "card";
+  renderModalSlot();
+  try {
+    const res = await client.pluginList(workspaceId);
+    state.pluginList = res.plugins;
+    state.selectedPluginId = res.plugins[0]?.pluginId ?? "";
+  } catch (err) {
+    state.pluginError = `加载沙箱插件列表失败: ${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    state.pluginBusy = false;
+    renderModalSlot();
+  }
+}
+
+async function executeSelectedPlugin(): Promise<void> {
+  if (!client.isConnected || !state.pluginWorkspaceId || !state.selectedPluginId) return;
+  let parsedInput: unknown = {};
+  const trimmed = state.pluginInputJson.trim();
+  if (trimmed) {
+    try {
+      parsedInput = JSON.parse(trimmed);
+    } catch (err) {
+      state.pluginError = `输入 JSON 格式错误: ${err instanceof Error ? err.message : String(err)}`;
+      renderModalSlot();
+      return;
+    }
+  }
+  state.pluginBusy = true;
+  state.pluginError = null;
+  renderModalSlot();
+  try {
+    const { meta, payload } = await client.pluginRun(
+      state.pluginWorkspaceId,
+      state.selectedPluginId,
+      state.pluginAction.trim() || undefined,
+      parsedInput
+    );
+    state.pluginOutputText = textDecoder.decode(payload);
+    state.pluginContentType = meta.contentType;
+    state.pluginExitCode = meta.exitCode;
+    state.pluginTruncated = meta.truncated;
+  } catch (err) {
+    state.pluginError = `沙箱插件执行失败或被安全拦截: ${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    state.pluginBusy = false;
+    renderModalSlot();
+  }
+}
+
+async function loadSandboxedPluginViewHtml(pluginId: string): Promise<void> {
+  state.pluginBusy = true;
+  state.pluginError = null;
+  renderModalSlot();
+  try {
+    const resp = await fetch(`/v1/plugins/${encodeURIComponent(pluginId)}/view`, {
+      method: "GET",
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+    if (!resp.ok) {
+      const txt = await resp.text().catch(() => "");
+      throw new Error(`HTTP ${resp.status} ${txt}`);
+    }
+    state.pluginViewHtml = await resp.text();
+    state.pluginViewMode = "iframe";
+  } catch (err) {
+    state.pluginViewMode = "card";
+    state.pluginViewHtml = null;
+    state.pluginError = `加载隔离视图失败: ${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    state.pluginBusy = false;
+    renderModalSlot();
+  }
+}
+
+function renderPluginModal(slot: HTMLElement): void {
+  const workspaces = state.catalog?.workspaces ?? [];
+  const wsOpts = workspaces
+    .map((w) => {
+      const sel = w.workspaceId === state.pluginWorkspaceId ? "selected" : "";
+      return `<option value="${escapeHtml(w.workspaceId)}" ${sel}>${escapeHtml(w.displayName)}</option>`;
+    })
+    .join("");
+  const plugOpts =
+    state.pluginList.length === 0
+      ? `<option value="">（当前工作区无预登记沙箱插件）</option>`
+      : state.pluginList
+          .map((p) => {
+            const sel = p.pluginId === state.selectedPluginId ? "selected" : "";
+            return `<option value="${escapeHtml(p.pluginId)}" ${sel}>${escapeHtml(p.displayName)} (v${escapeHtml(p.version)})${p.hasView ? " [含隔离视图]" : ""}</option>`;
+          })
+          .join("");
+  const activePlug = state.pluginList.find((p) => p.pluginId === state.selectedPluginId);
+  const formattedOut = formatPluginOutput(state.pluginOutputText, state.pluginContentType);
+
+  slot.innerHTML = `
+    <div class="modal-backdrop">
+      <div class="modal-card xlarge">
+        <h2 style="font-size:16px;margin:0 0 8px 0;">Gate-3 OS 内核沙箱外部插件（零 PTY 写回 · 双检 SHA-256）</h2>
+        <p style="font-size:12px;color:var(--muted);margin:0 0 10px 0;">
+          仅运行宿主机 config.toml 预登记且 SHA-256 钉扎的短生命周期只读插件（Linux Landlock+Seccomp / Windows AppContainer+JobObject）。自定义视图运行于无 <code>allow-same-origin</code> 的 <code>sandbox=&quot;allow-scripts&quot;</code> 与 <code>connect-src 'none'</code> 隔离 iframe 中，仅接收单向只读数据。
+        </p>
+
+        <div class="readonly-controls">
+          <select id="plug-ws-select" aria-label="插件工作区">${wsOpts}</select>
+          <select id="plug-id-select" aria-label="沙箱插件">${plugOpts}</select>
+        </div>
+
+        <div class="plugin-input-row">
+          <input type="text" id="plug-action-input" placeholder="action (默认 default)" value="${escapeHtml(state.pluginAction)}" />
+          <input type="text" id="plug-json-input" placeholder='JSON 输入 (例如 {})' value="${escapeHtml(state.pluginInputJson)}" />
+          <button class="primary" id="btn-plug-run" ${!activePlug || state.pluginBusy ? "disabled" : ""}>${state.pluginBusy ? "沙箱执行中…" : "沙箱执行"}</button>
+        </div>
+
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px;font-size:12px;">
+          ${
+            state.pluginExitCode !== null
+              ? `<span class="pill">exitCode=${state.pluginExitCode}</span><span class="pill">${escapeHtml(state.pluginContentType)}</span>${state.pluginTruncated ? `<span class="pill attention">已按上限截断</span>` : ""}`
+              : ""
+          }
+          ${
+            activePlug?.hasView
+              ? `<button id="btn-plug-toggle-view" ${state.pluginBusy ? "disabled" : ""}>${state.pluginViewMode === "iframe" ? "切回安全纯文本卡片" : "切换隔离 iframe 视图"}</button>`
+              : ""
+          }
+        </div>
+
+        ${
+          state.pluginViewMode === "iframe" && state.pluginViewHtml !== null
+            ? `<iframe id="plugin-sandbox-iframe" class="plugin-iframe-frame" sandbox="allow-scripts" referrerpolicy="no-referrer" title="Sandboxed Plugin View"></iframe>`
+            : `<pre class="readonly-pre">${escapeHtml(formattedOut || (state.pluginBusy ? "正在内核沙箱中执行…" : "（点击「沙箱执行」运行只读插件）"))}</pre>`
+        }
+
+        ${state.pluginError ? `<div class="error-text">${escapeHtml(state.pluginError)}</div>` : ""}
+
+        <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px;">
+          <button class="primary" id="btn-plug-close">关闭插件面板</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  // Mount sandboxed HTML via srcdoc property (strictly NO allow-same-origin) & push data one-way!
+  if (state.pluginViewMode === "iframe" && state.pluginViewHtml !== null) {
+    const iframe = document.getElementById("plugin-sandbox-iframe") as HTMLIFrameElement | null;
+    if (iframe) {
+      let parsedJson: unknown = null;
+      if (state.pluginContentType.includes("json")) {
+        try {
+          parsedJson = JSON.parse(state.pluginOutputText);
+        } catch {
+          parsedJson = null;
+        }
+      }
+      const dataPayload = {
+        type: "mlca:plugin-data",
+        pluginId: state.selectedPluginId,
+        workspaceId: state.pluginWorkspaceId,
+        exitCode: state.pluginExitCode,
+        contentType: state.pluginContentType,
+        truncated: state.pluginTruncated,
+        text: state.pluginOutputText,
+        json: parsedJson,
+      };
+      iframe.addEventListener(
+        "load",
+        () => {
+          // Strictly one-way push to opaque-origin sandbox iframe; host ignores all messages from iframe.
+          iframe.contentWindow?.postMessage(dataPayload, "*");
+        },
+        { once: true }
+      );
+      iframe.srcdoc = state.pluginViewHtml;
+    }
+  }
+
+  const wsSel = document.getElementById("plug-ws-select") as HTMLSelectElement | null;
+  wsSel?.addEventListener("change", () => {
+    void loadPluginsForWorkspace(wsSel.value);
+  });
+
+  const plugSel = document.getElementById("plug-id-select") as HTMLSelectElement | null;
+  plugSel?.addEventListener("change", () => {
+    state.selectedPluginId = plugSel.value;
+    state.pluginOutputText = "";
+    state.pluginViewHtml = null;
+    state.pluginViewMode = "card";
+    state.pluginExitCode = null;
+    state.pluginError = null;
+    renderModalSlot();
+  });
+
+  const actionEl = document.getElementById("plug-action-input") as HTMLInputElement | null;
+  actionEl?.addEventListener("input", () => {
+    state.pluginAction = actionEl.value;
+  });
+  const jsonEl = document.getElementById("plug-json-input") as HTMLInputElement | null;
+  jsonEl?.addEventListener("input", () => {
+    state.pluginInputJson = jsonEl.value;
+  });
+
+  document.getElementById("btn-plug-run")?.addEventListener("click", () => {
+    void executeSelectedPlugin();
+  });
+
+  document.getElementById("btn-plug-toggle-view")?.addEventListener("click", () => {
+    if (state.pluginViewMode === "iframe") {
+      state.pluginViewMode = "card";
+      renderModalSlot();
+    } else if (state.selectedPluginId) {
+      void loadSandboxedPluginViewHtml(state.selectedPluginId);
+    }
+  });
+
+  document.getElementById("btn-plug-close")?.addEventListener("click", () => {
+    state.showPluginModal = false;
+    state.pluginOutputText = "";
+    state.pluginViewHtml = null;
+    state.pluginViewMode = "card";
+    state.pluginError = null;
+    renderModalSlot();
+  });
+}
+
 function renderModalSlot(): void {
   const slot = document.getElementById("modal-slot");
   if (!slot) return;
+  if (state.showWindowModal) {
+    renderWindowModal(slot);
+    return;
+  }
+  if (state.showPluginModal) {
+    renderPluginModal(slot);
+    return;
+  }
   if (state.showTranscriptModal) {
     renderTranscriptModal(slot);
     return;
@@ -1529,6 +2219,7 @@ document.addEventListener("visibilitychange", () => {
   if (!state.auth?.authenticated) return;
   if (document.hidden) {
     cancelReconnectTimer();
+    stopWindowPoll();
     state.privacyHidden = true;
     renderPrivacySlot();
 
@@ -1536,15 +2227,18 @@ document.addEventListener("visibilitychange", () => {
     if (bgClearTimer !== null) window.clearTimeout(bgClearTimer);
     bgClearTimer = window.setTimeout(() => {
       bgIdleDisconnected = true;
+      wipeExtensionModalsMemory();
       client.disconnect(true);
       clearTerminalMemory();
       state.wsConnected = false;
       state.statusToast = `切后台超过 ${idleSecs}s，已自动断连并清空终端内存缓冲`;
+      renderModalSlot();
       updateConsoleBanners();
     }, idleSecs * 1000);
   } else {
     state.privacyHidden = false;
     renderPrivacySlot();
+    syncWindowPollTimer();
     if (bgClearTimer !== null) {
       window.clearTimeout(bgClearTimer);
       bgClearTimer = null;

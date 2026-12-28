@@ -15,10 +15,15 @@ import {
   InputAckStatus,
   InputAckStatusValue,
   InputModeValue,
+  PluginListResult,
+  PluginRunResult,
   ResizeResult,
   SessionSummary,
   TranscriptListResult,
   TranscriptReadResult,
+  WindowCaptureResult,
+  WindowClickButton,
+  WindowStatusResult,
   WS_CLOSE_DEVICE_REVOKED,
   WS_CLOSE_SESSION_EXPIRED,
   WS_SUBPROTOCOL,
@@ -333,6 +338,24 @@ export class MlcaClient {
     return this.callRpc("session.close", { sessionId });
   }
 
+  private async awaitReadonlyPayload(streamId: number, timeoutLabel: string): Promise<Uint8Array> {
+    const buffered = this.readonlyBuffers.get(streamId);
+    if (buffered !== undefined) {
+      this.readonlyBuffers.delete(streamId);
+      return buffered;
+    }
+    return await new Promise<Uint8Array>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        this.readonlyWaiters.delete(streamId);
+        reject(new Error(timeoutLabel));
+      }, 5000);
+      this.readonlyWaiters.set(streamId, (bytes) => {
+        window.clearTimeout(timer);
+        resolve(bytes);
+      });
+    });
+  }
+
   transcriptList(workspaceId: string): Promise<TranscriptListResult> {
     return this.callRpc<TranscriptListResult>("transcript.list", { workspaceId });
   }
@@ -349,21 +372,57 @@ export class MlcaClient {
       byteOffset,
       maxBytes,
     });
-    const buffered = this.readonlyBuffers.get(meta.streamId);
-    if (buffered !== undefined) {
-      this.readonlyBuffers.delete(meta.streamId);
-      return { meta, payload: buffered };
-    }
-    const payload = await new Promise<Uint8Array>((resolve, reject) => {
-      const timer = window.setTimeout(() => {
-        this.readonlyWaiters.delete(meta.streamId);
-        reject(new Error("等待 0x20 只读日志数据帧超时"));
-      }, 3000);
-      this.readonlyWaiters.set(meta.streamId, (bytes) => {
-        window.clearTimeout(timer);
-        resolve(bytes);
-      });
+    const payload = await this.awaitReadonlyPayload(meta.streamId, "等待 0x20 只读日志数据帧超时");
+    return { meta, payload };
+  }
+
+  windowStatus(workspaceId: string): Promise<WindowStatusResult> {
+    return this.callRpc<WindowStatusResult>("window.status", { workspaceId });
+  }
+
+  async windowCapture(
+    workspaceId: string
+  ): Promise<{ meta: WindowCaptureResult; payload: Uint8Array }> {
+    const meta = await this.callRpc<WindowCaptureResult>("window.capture", { workspaceId });
+    const payload = await this.awaitReadonlyPayload(meta.streamId, "等待 0x20 单窗口预览帧超时");
+    return { meta, payload };
+  }
+
+  windowClipboard(workspaceId: string, text: string): Promise<{ ok: boolean }> {
+    return this.callRpc<{ ok: boolean }>("window.clipboard", { workspaceId, text });
+  }
+
+  windowClick(
+    workspaceId: string,
+    relX: number,
+    relY: number,
+    button: WindowClickButton = "left"
+  ): Promise<{ ok: boolean }> {
+    return this.callRpc<{ ok: boolean }>("window.click", {
+      workspaceId,
+      relX,
+      relY,
+      button,
     });
+  }
+
+  pluginList(workspaceId: string): Promise<PluginListResult> {
+    return this.callRpc<PluginListResult>("plugin.list", { workspaceId });
+  }
+
+  async pluginRun(
+    workspaceId: string,
+    pluginId: string,
+    action?: string,
+    input: unknown = {}
+  ): Promise<{ meta: PluginRunResult; payload: Uint8Array }> {
+    const meta = await this.callRpc<PluginRunResult>("plugin.run", {
+      workspaceId,
+      pluginId,
+      ...(action ? { action } : {}),
+      input,
+    });
+    const payload = await this.awaitReadonlyPayload(meta.streamId, "等待 0x20 沙箱插件输出帧超时");
     return { meta, payload };
   }
 

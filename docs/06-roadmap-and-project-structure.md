@@ -1,6 +1,6 @@
 # 06 - 渐进式路线图、推荐目录结构与预登记配置规范
 
-本文档按照**“先跑通最小高可信闭环（一个宿主 × 一个 CLI），再逐项实测扩平台与工具覆盖，最后对高阶模块分设独立验收门槛”**的工程节奏，定义 MLCA 的研发路线图（当前阶段一、阶段二核心 Crates 与 PWA 客户端，以及阶段三 Gate 1/2/3 模块底座与四套自动化端到端验收套件已全部编码就绪，正处于真机 Tailnet 实测签收阶段；所有阶段三扩展默认保持冷态零开销关闭，第三方外部插件入口继续硬门禁锁定）、工程目录结构以及宿主机预登记配置文件标准。
+本文档按照**“先跑通最小高可信闭环（一个宿主 × 一个 CLI），再逐项实测扩平台与工具覆盖，最后对高阶模块分设独立验收门槛”**的工程节奏，定义 MLCA 的研发路线图（当前阶段一、阶段二核心 Crates 与 PWA 客户端，以及阶段三 Gate 1/2/3 模块——含真实 Win32/X11 单窗口后端、PWA 单窗口预览与沙箱插件视图、Linux Landlock+Seccomp 与 Windows AppContainer 沙箱宿主——均已编码就绪并通过自动化端到端验收；所有阶段三扩展出厂默认保持冷态零开销关闭，正处于各平台与 CLI 真机 Tailnet 实测签收阶段）、工程目录结构以及宿主机预登记配置文件标准。
 
 ---
 
@@ -89,9 +89,9 @@ mlca/
     ├── adapter-readonly-transcript/  # [Gate 1 已实现] 无 mlca-pty/网络依赖、0x20 单向只读会话日志适配器
     ├── notify-status-only/           # [Gate 1 已实现] 物理隔离路径与正文、强制 HTTPS 的纯状态通知模块
     ├── bridge-dsh-web/               # [Gate 2A 已实现] 独立 HTTPS 端口 Origin、剥离 MLCA Cookie、保留 DSH 上游鉴权的 HTTP/WS 转发桥
-    ├── stream-single-window/         # [Gate 2B 已实现] 本机 `mlca window grant` 物理授权、禁全屏、只读预览/剪贴板/相对坐标点击三级开关模块
-    ├── plugin-sandbox/               # [Gate 3 沙箱底座已实现] Linux Landlock ABI v7 + Seccomp-BPF / Win JobObject (ACTIVE_PROCESS=1) 强制沙箱与逃逸拦截套件
-    └── native-app/                   # [独立路线] 独立鉴权设计的跨端原生客户端工程
+    ├── stream-single-window/         # [Gate 2B 已实现] Win32/X11 真实单窗口 PNG 捕获与防遮挡校验点击、macOS 预留、`mlca window list / grant --interactive`
+    ├── plugin-sandbox/               # [Gate 3 已实现] Linux Landlock+Seccomp / Win 0 能力 AppContainer+JobObject / macOS Seatbelt 预留 + plugin.toml SHA-256 双检宿主
+    └── native-app/                   # [独立路线·待建] 独立鉴权设计的跨端原生客户端工程
 ```
 
 ---
@@ -149,11 +149,12 @@ allowed_workspaces = ["mlca-main"]
 
 [extensions]
 # 所有进阶模块出厂一律默认关闭 (enabled = false 时 0 线程 / 0 内存 / 0 监听开销)
-# Gate 1 模块已支持按需独立开启；Gate 2 模块在完成独立专项验收前继续硬门禁锁定拒绝启用
-readonly_transcript_adapter = false
-status_only_notification    = false
-dsh_official_web_forward    = false
-single_window_preview       = false
+# Gate 1 / Gate 2 / Gate 3 均可按独立验收门槛按需启用；其中 Gate 3 启动期强制校验当前平台 OS 内核沙箱可用
+readonly_transcript_adapter  = false
+status_only_notification     = false
+dsh_official_web_forward     = false
+single_window_preview        = false
+external_third_party_plugins = false
 
 # 可选：当 extensions.status_only_notification = true 时必填严格 https:// 推送端点 (仅外发抽象状态，零路径/零正文)
 # [notification]
@@ -167,4 +168,16 @@ single_window_preview       = false
 # [dsh_web]
 # listen_port   = 9443
 # upstream_addr = "127.0.0.1:3000"
+
+# 可选：当 extensions.single_window_preview = true 时限制单窗口 PNG 预览帧字节上限 (默认 1048576 = 1 MiB)
+# [window_preview]
+# max_frame_bytes = 1048576
+
+# 可选：当 extensions.external_third_party_plugins = true 时须显式预登记插件清单、SHA-256 哈希与绑定的 local 工作区
+# [[plugins]]
+# id = "repo-inspector"
+# manifest_path = "/home/dev/.config/mlca/plugins/repo-inspector/plugin.toml"
+# binary_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+# view_html_sha256 = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+# allowed_workspaces = ["local-repo"]
 ```

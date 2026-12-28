@@ -118,6 +118,8 @@ pub struct MlcaConfig {
     #[serde(default)]
     pub tools: Vec<ToolConfig>,
     #[serde(default)]
+    pub plugins: Vec<ExternalPluginConfig>,
+    #[serde(default)]
     pub extensions: ExtensionsConfig,
     #[serde(default)]
     pub notification: NotificationConfig,
@@ -245,6 +247,24 @@ pub struct ToolConfig {
     pub program: String,
     #[serde(default)]
     pub args: Vec<String>,
+    pub allowed_workspaces: Vec<String>,
+}
+
+/// Host pre-registered Stage 3 Gate-3 external sandboxed plugin (`docs/05 §5`).
+/// Binary & optional sandboxed view HTML are SHA-256 pinned in `config.toml` and double-checked
+/// at daemon startup and immediately before every invocation (anti-TOCTOU).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalPluginConfig {
+    pub id: String,
+    pub manifest_path: PathBuf,
+    /// Required 64-char lowercase hex SHA-256 digest of the plugin executable binary.
+    pub binary_sha256: String,
+    /// Optional 64-char lowercase hex SHA-256 digest of the plugin's sandboxed HTML view
+    /// (required whenever `plugin.toml` declares `view_html`).
+    #[serde(default)]
+    pub view_html_sha256: Option<String>,
+    /// Pre-registered `kind = "local"` workspace IDs allowed to invoke this plugin (`wsl2` rejected).
     pub allowed_workspaces: Vec<String>,
 }
 
@@ -566,8 +586,9 @@ impl MlcaConfig {
         // - Gate 1 (`readonly_transcript_adapter`, `status_only_notification`)
         // - Gate 2 (`dsh_official_web_forward` [Separate Web Origin + loopback upstream],
         //           `single_window_preview` [host-local physical grant ladder])
-        // - Gate 3 (`external_third_party_plugins`): remains disallowed at config load until
-        //   per-platform external plugin manifest + kernel sandbox runner is explicitly opened.
+        // - Gate 3 (`external_third_party_plugins`): validates pre-registered SHA-256 pinned
+        //   `[[plugins]]` bound strictly to `kind = "local"` workspaces; actual startup also
+        //   enforces mandatory OS kernel isolation (`supports_full_gate3_kernel_isolation()`).
         if self.extensions.readonly_transcript_adapter
             && (self.transcript_adapter.max_read_bytes < MIN_TRANSCRIPT_MAX_READ_BYTES
                 || self.transcript_adapter.max_read_bytes > MAX_TRANSCRIPT_MAX_READ_BYTES)
@@ -596,10 +617,60 @@ impl MlcaConfig {
                 ),
             });
         }
-        if self.extensions.external_third_party_plugins {
-            return Err(ConfigError::Stage1ExtensionDisallowed(
-                "external_third_party_plugins",
-            ));
+        if self.extensions.external_third_party_plugins && self.plugins.is_empty() {
+            return Err(ConfigError::InvalidValue {
+                field: "plugins".into(),
+                reason: "at least one pre-registered [[plugins]] entry is required when extensions.external_third_party_plugins = true".into(),
+            });
+        }
+        let mut plugin_ids = HashSet::new();
+        for plug in &self.plugins {
+            validate_identifier("plugins.id", &plug.id)?;
+            if !plugin_ids.insert(plug.id.as_str()) {
+                return Err(ConfigError::DuplicateId {
+                    kind: "plugin",
+                    id: plug.id.clone(),
+                });
+            }
+            if plug.manifest_path.as_os_str().is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    field: format!("plugins[{}].manifest_path", plug.id),
+                    reason: "must not be empty".into(),
+                });
+            }
+            validate_sha256_hex(
+                &format!("plugins[{}].binary_sha256", plug.id),
+                &plug.binary_sha256,
+            )?;
+            if let Some(ref view_hash) = plug.view_html_sha256 {
+                validate_sha256_hex(
+                    &format!("plugins[{}].view_html_sha256", plug.id),
+                    view_hash,
+                )?;
+            }
+            if plug.allowed_workspaces.is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    field: format!("plugins[{}].allowed_workspaces", plug.id),
+                    reason: "must reference at least one local workspace".into(),
+                });
+            }
+            for ws_id in &plug.allowed_workspaces {
+                let Some(ws) = self.workspace(ws_id) else {
+                    return Err(ConfigError::UnknownWorkspaceRef {
+                        tool_id: plug.id.clone(),
+                        workspace_id: ws_id.clone(),
+                    });
+                };
+                if ws.kind != WorkspaceKind::Local {
+                    return Err(ConfigError::InvalidValue {
+                        field: format!("plugins[{}].allowed_workspaces", plug.id),
+                        reason: format!(
+                            "external sandboxed plugins may only bind kind = \"local\" workspaces (workspace '{}' is wsl2)",
+                            ws.id
+                        ),
+                    });
+                }
+            }
         }
 
         Ok(())
@@ -611,6 +682,10 @@ impl MlcaConfig {
 
     pub fn tool(&self, tool_id: &str) -> Option<&ToolConfig> {
         self.tools.iter().find(|t| t.id == tool_id)
+    }
+
+    pub fn plugin(&self, plugin_id: &str) -> Option<&ExternalPluginConfig> {
+        self.plugins.iter().find(|p| p.id == plugin_id)
     }
 }
 
@@ -673,6 +748,20 @@ fn is_absolute_host_path(path: &str) -> bool {
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn validate_sha256_hex(field: &str, value: &str) -> Result<(), ConfigError> {
+    let valid = value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !valid {
+        return Err(ConfigError::InvalidValue {
+            field: field.into(),
+            reason: "must be a 64-character lowercase hex SHA-256 digest".into(),
+        });
+    }
+    Ok(())
 }
 
 fn validate_identifier(field: &str, id: &str) -> Result<(), ConfigError> {
@@ -956,20 +1045,36 @@ single_window_preview       = false
             Err(ConfigError::PrivilegedExecutionForbidden)
         );
 
-        // Gate-3 external third-party plugins remain blocked at config load.
-        let gate3_true = format!("{DOCS_06_STANDARD_CONFIG}\nexternal_third_party_plugins = true\n");
-        // Insert inside [extensions]
+        // Gate-3 external third-party plugins require pre-registered [[plugins]] bound to local workspaces.
         let gate3_in_ext = DOCS_06_STANDARD_CONFIG.replace(
             "single_window_preview       = false",
             "single_window_preview       = false\nexternal_third_party_plugins = true",
         );
-        let _ = gate3_true;
-        assert_eq!(
+        assert!(matches!(
             MlcaConfig::parse_and_validate(&gate3_in_ext),
-            Err(ConfigError::Stage1ExtensionDisallowed(
-                "external_third_party_plugins"
-            ))
+            Err(ConfigError::InvalidValue { field, .. }) if field == "plugins"
+        ));
+
+        // Gate-3 plugin binding a `wsl2` workspace MUST be rejected!
+        let gate3_wsl2 = format!(
+            "{gate3_in_ext}\n[[plugins]]\nid = \"bad-wsl-plugin\"\nmanifest_path = \"/opt/p/plugin.toml\"\nbinary_sha256 = \"{}\"\nallowed_workspaces = [\"mlca-main\"]\n",
+            "a".repeat(64)
         );
+        assert!(matches!(
+            MlcaConfig::parse_and_validate(&gate3_wsl2),
+            Err(ConfigError::InvalidValue { field, .. }) if field == "plugins[bad-wsl-plugin].allowed_workspaces"
+        ));
+
+        // Gate-3 plugin with valid SHA-256 bound to a `local` workspace passes schema validation.
+        let gate3_local_ok = format!(
+            "{gate3_in_ext}\n[[workspaces]]\nid = \"local-dev\"\ndisplay_name = \"Local\"\nkind = \"local\"\ncwd = \"/home/dev/repo\"\n[[plugins]]\nid = \"repo-inspector\"\nmanifest_path = \"/home/dev/plugins/repo/plugin.toml\"\nbinary_sha256 = \"{}\"\nview_html_sha256 = \"{}\"\nallowed_workspaces = [\"local-dev\"]\n",
+            "0".repeat(64),
+            "f".repeat(64)
+        );
+        let parsed_g3 = MlcaConfig::parse_and_validate(&gate3_local_ok).unwrap();
+        assert!(parsed_g3.extensions.external_third_party_plugins);
+        assert_eq!(parsed_g3.plugins.len(), 1);
+        assert_eq!(parsed_g3.plugins[0].id, "repo-inspector");
 
         // Gate-2A `dsh_official_web_forward = true` enforces Separate Web Origin (`listen_port != network.listen_port`)
         // and strict loopback `upstream_addr`.

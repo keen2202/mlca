@@ -11,7 +11,8 @@ pub mod tls;
 pub mod webauthn;
 
 pub use http::{
-    build_router, AuthWebState, StaticAsset, StaticAssetStore, WsUpgradeHandler,
+    build_router, AuthWebState, PluginViewError, PluginViewProvider, StaticAsset, StaticAssetStore,
+    WsUpgradeHandler,
 };
 pub use tailscale::{
     enumerate_tailscale_bind_addrs, is_tailscale_ip, LocalTailscaledClient, TailscaleClient,

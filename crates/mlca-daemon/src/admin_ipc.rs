@@ -1,5 +1,7 @@
 use mlca_authz::{PairingCodeInfo, PairingRequest, TrustedDeviceView, UnifiedAuthRegistry};
-use mlca_protocol::{MlcaConfig, SessionSummary, WindowGrantSummary, WorkspacePerm};
+use mlca_protocol::{
+    DesktopWindowInfo, MlcaConfig, SessionSummary, WindowGrantSummary, WorkspacePerm,
+};
 use mlca_pty::SessionManager;
 use mlca_stream_single_window::SingleWindowController;
 use serde::{Deserialize, Serialize};
@@ -40,13 +42,17 @@ pub enum AdminRequest {
     SessionClose {
         session_id: u32,
     },
+    WindowList,
     WindowGrantsList,
     WindowGrant {
         workspace_id: String,
         window_id: String,
-        window_title: String,
-        width: u32,
-        height: u32,
+        #[serde(default)]
+        window_title: Option<String>,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
         allow_clipboard: bool,
         allow_click: bool,
     },
@@ -80,6 +86,9 @@ pub enum AdminResponse {
     },
     SessionClosed {
         session_id: u32,
+    },
+    DesktopWindows {
+        windows: Vec<DesktopWindowInfo>,
     },
     WindowGrants {
         grants: Vec<WindowGrantSummary>,
@@ -215,6 +224,19 @@ async fn handle_admin_request(
                 },
             }
         }
+        AdminRequest::WindowList => {
+            let Some(wc) = window_controller else {
+                return AdminResponse::Error {
+                    message: "extensions.single_window_preview is disabled on this host".into(),
+                };
+            };
+            match wc.list_host_windows() {
+                Ok(windows) => AdminResponse::DesktopWindows { windows },
+                Err(err) => AdminResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
         AdminRequest::WindowGrantsList => {
             let Some(wc) = window_controller else {
                 return AdminResponse::Error {
@@ -244,7 +266,7 @@ async fn handle_admin_request(
                     message: format!("unknown pre-registered workspace '{workspace_id}'"),
                 };
             }
-            match wc.grant_local_window(
+            match wc.grant_local_window_auto(
                 workspace_id,
                 window_id,
                 window_title,

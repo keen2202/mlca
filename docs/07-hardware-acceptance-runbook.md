@@ -97,7 +97,25 @@
 
 ---
 
-## 3. 签收记录回填规范
+## 3. 阶段三 Gate-2B / Gate-3 真机专项签收步骤（独立验收，互不代替）
+
+1. **Gate-2B 真实单窗口串流（Windows 11 / Linux X11）**：
+   - 在 `config.toml` 开启 `extensions.single_window_preview = true` 后运行 `mlca doctor`，确认 `extension.single_window_backend` 为 `PASS`（Wayland-only 会话预期为 `WARN` 并 fail-closed）；
+   - 在宿主机桌面打开目标窗口（如 DSH 桌面端），执行：
+     ```bash
+     ./mlca window list
+     ./mlca window grant --interactive --workspace <workspace_id>
+     ```
+     确认列出合法非全屏窗口、Windows 下弹出原生 `MessageBoxW` 物理确认框（Linux 下须手动键入 `yes`）；
+   - 在手机浏览器打开顶栏 **`单窗口预览`**：验证仅在有本机授权后才显示真实 `image/png` 画面；验证开启 Step 2 后剪贴板仅写入宿主机系统剪贴板、不自动触发 `Ctrl+V`；验证开启 Step 3 后将另一窗口遮挡目标点时点击被宿主机安全拦截，解除遮挡后点击精准命中高 DPI 客户区像素。
+2. **Gate-3 第三方外部插件沙箱与隔离视图（Linux x86_64 / Windows 11）**：
+   - 在 Windows 11 宿主机运行 `cargo test -p mlca-plugin-sandbox` 实测 `windows_appcontainer_blocks_file_escape_write_network_and_child_spawn`，确认 0 能力 AppContainer + JobObject 100% 拦截越权读文件、白名单写文件、TCP 外联与子进程派生；
+   - 在 `config.toml` 预登记 `[[plugins]]` 与 SHA-256 哈希后运行 `mlca doctor` 确认 `sandbox.gate3_kernel` 与 `plugin.<id>` 全部 `PASS`；
+   - 在浏览器打开 **`沙箱插件`** 并切至 **`隔离 iframe 视图`**，在开发者工具确认 iframe 内脚本无法读取 `document.cookie`、`window.parent` 或发起 `fetch()`/`WebSocket`（被 CSP `connect-src 'none'` 与 opaque origin 阻断）；修改磁盘插件文件 1 字节后确认下次调用立即返回 `E_PLUGIN_INTEGRITY_FAILED` / `HTTP 409`。
+
+---
+
+## 4. 签收记录回填规范
 
 每完成一组「宿主平台 × 目标 CLI」的上述全套实机测试后，按以下四要素更新 [04-ai-tool-integration-matrix.md](04-ai-tool-integration-matrix.md)：
 1. **宿主机系统版本与内核/WSL 发行版版本**（例如 `Windows 11 24H2 + WSL2 Ubuntu 24.04.5`）；

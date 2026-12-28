@@ -1,16 +1,21 @@
 import { describe, expect, it } from "vitest";
 import {
   canManageSession,
+  canShowWindowClick,
+  canShowWindowClipboard,
   canSubmitCreateSession,
+  canWriteWorkspace,
+  computeNormalizedWindowCoords,
   computePinchedFontSize,
   computeReconnectDelayMs,
   countBackgroundAttentionSessions,
   filterToolsForWorkspace,
+  formatPluginOutput,
   getManageableWorkspaces,
   sessionSwitcherSignature,
   shouldPreserveWriterReady,
 } from "./console_helpers";
-import type { CatalogListResult, SessionSummary } from "./protocol";
+import type { CatalogListResult, SessionSummary, WindowGrantSummary } from "./protocol";
 
 const sampleCatalog: CatalogListResult = {
   workspaces: [
@@ -151,5 +156,54 @@ describe("Console helpers (workspace/tool filtering, exit node gate, pinch zoom)
     const sigC = sessionSwitcherSignature([s1, { ...s2, attentionHint: "none" }], 1);
     expect(sigA).toBe(sigB);
     expect(sigA).not.toBe(sigC);
+  });
+
+  it("enforces Gate-2B staged clipboard/click visibility and normalizes window coordinates", () => {
+    const baseGrant: WindowGrantSummary = {
+      workspaceId: "ws-wsl",
+      windowId: "hwnd-0x1",
+      windowTitle: "DSH",
+      width: 2560,
+      height: 1440,
+      allowClipboard: false,
+      allowClick: false,
+    };
+    expect(canWriteWorkspace(sampleCatalog, "ws-wsl")).toBe(true);
+    expect(canWriteWorkspace(sampleCatalog, "ws-linux")).toBe(false);
+
+    // Step 1: read-only grant hides both clipboard and click even for write device
+    expect(canShowWindowClipboard(sampleCatalog, baseGrant)).toBe(false);
+    expect(canShowWindowClick(sampleCatalog, baseGrant)).toBe(false);
+
+    // Step 2 & 3 granted locally: visible ONLY for write workspace, NEVER for view-only workspace!
+    expect(
+      canShowWindowClipboard(sampleCatalog, { ...baseGrant, allowClipboard: true })
+    ).toBe(true);
+    expect(
+      canShowWindowClipboard(sampleCatalog, {
+        ...baseGrant,
+        workspaceId: "ws-linux",
+        allowClipboard: true,
+      })
+    ).toBe(false);
+    expect(canShowWindowClick(sampleCatalog, { ...baseGrant, allowClick: true })).toBe(true);
+    expect(
+      canShowWindowClick(sampleCatalog, { ...baseGrant, workspaceId: "ws-linux", allowClick: true })
+    ).toBe(false);
+
+    // Relative coordinates clamp strictly within [0.0, 1.0]
+    expect(
+      computeNormalizedWindowCoords(150, 75, { left: 100, top: 50, width: 200, height: 100 })
+    ).toEqual({ relX: 0.25, relY: 0.25 });
+    expect(
+      computeNormalizedWindowCoords(999, -50, { left: 100, top: 50, width: 200, height: 100 })
+    ).toEqual({ relX: 1, relY: 0 });
+    expect(
+      computeNormalizedWindowCoords(10, 10, { left: 0, top: 0, width: 0, height: 100 })
+    ).toBeNull();
+
+    // JSON plugin output pretty-formats safely; invalid JSON falls back verbatim
+    expect(formatPluginOutput('{"ok":true}', "application/json")).toContain('\n  "ok": true\n');
+    expect(formatPluginOutput("plain text", "text/plain")).toBe("plain text");
   });
 });

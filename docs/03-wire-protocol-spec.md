@@ -251,9 +251,11 @@ export interface SessionSummary {
 | `transcript.list` | Client -> Server | 目标工作区 `view`（且需启用 `readonly_transcript_adapter`） | `{ workspaceId }` | 列出本地工作区内通过 `canonicalize()` 与敏感凭证黑名单过滤的安全只读日志文件 |
 | `transcript.read` | Client -> Server | 目标工作区 `view`（且需启用 `readonly_transcript_adapter`） | `{ workspaceId, relativePath, byteOffset?, maxBytes? }` | 校验符号链接未越界且非敏感凭证文件后，通过 `0x20 PLUGIN_READONLY` 单向帧下发只读切片并返回 `{ streamId, byteOffset, byteLen, totalSizeBytes, eof }` |
 | `window.status` | Client -> Server | 目标工作区 `view`（且需启用 `single_window_preview`） | `{ workspaceId }` | 查询宿主机本地 `mlca window grant` 当前是否对该工作区授予了单窗口预览（无远程开启接口） |
-| `window.capture` | Client -> Server | 目标工作区 `view`（需本机激活单窗口授权） | `{ workspaceId }` | 捕获宿主机本机授权的指定单窗口预览帧，通过 `0x20 PLUGIN_READONLY` 下发并返回尺寸与 MIME 元信息 |
-| `window.clipboard` | Client -> Server | 目标工作区 **`write`**（且本机单独开启 `--allow-clipboard`） | `{ workspaceId, text }` | 向本机授权单窗口投递有界剪贴板纯文本（默认关闭，未勾选本机二次开关时返回 `-32016`） |
-| `window.click` | Client -> Server | 目标工作区 **`write`**（且本机单独开启 `--allow-click`） | `{ workspaceId, relX, relY, button? }` | 在本机授权单窗口内执行严格归一化 `[0.0, 1.0]` 相对坐标点击（禁止全屏或越界坐标） |
+| `window.capture` | Client -> Server | 目标工作区 `view`（需本机激活单窗口授权） | `{ workspaceId }` | 通过真实 OS 单窗口后端（Win32 `PrintWindow` / Linux X11 `XGetImage`）捕获并等比压缩为有界 `image/png`，经 `0x20 PLUGIN_READONLY` 下发并返回预览尺寸与字节数 |
+| `window.clipboard` | Client -> Server | 目标工作区 **`write`**（且本机单独开启 `--allow-clipboard`） | `{ workspaceId, text }` | 向宿主机系统剪贴板写入有界纯文本（绝不自动发送 `Ctrl+V`；默认关闭，未勾选本机二次开关时返回 `-32016`） |
+| `window.click` | Client -> Server | 目标工作区 **`write`**（且本机单独开启 `--allow-click`） | `{ workspaceId, relX, relY, button? }` | 将归一化 `[0.0, 1.0]` 实时映射至目标窗口当前真实客户区像素，经防遮挡归属核验（Win32 `WindowFromPoint` / X11 顶层校验）后执行点击 |
+| `plugin.list` | Client -> Server | 目标工作区 `view`（且需启用 `external_third_party_plugins`） | `{ workspaceId }` | 列出宿主机 `config.toml` 预登记且绑定至该 `local` 工作区的 Gate-3 沙箱外部插件摘要（含是否声明隔离前端视图 `hasView`） |
+| `plugin.run` | Client -> Server | 目标工作区 `view`（且需启用 `external_third_party_plugins`） | `{ workspaceId, pluginId, action?, input? }` | 执行调用前二次 SHA-256 防 TOCTOU 核验与凭证黑名单检查，在 OS 内核沙箱内无状态单次运行插件并通过 `0x20 PLUGIN_READONLY` 下发只读输出（零 PTY 写回）；自定义前端视图另通过 Surface B `GET /v1/plugins/:id/view`（强制 `CSP: default-src 'none'; ...; sandbox allow-scripts`）加载 |
 | `auth.expiring_soon` | Server -> Client | 服务端推送 | `{ expiresInSecs }` | 提醒前端在到期断连前引导用户调用 `POST /v1/auth/reassert` 续期 |
 | `auth.session_updated` | Server -> Client | 服务端推送 | `{ sessionExpiresAtMs }` | 在活跃操作顺延 `idle_ttl` 或完成 `reassert` 后同步最新票据截止时间戳 |
 | `catalog.updated` | Server -> Client | 服务端推送 | `CatalogListResult` | 在线更新设备工作区/权限（`mlca devices update`）或检测到 Exit Node 状态变更时即时推送最新可见目录与角色 |

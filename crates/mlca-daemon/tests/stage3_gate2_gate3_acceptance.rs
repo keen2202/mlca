@@ -26,12 +26,15 @@ use mlca_daemon::admin_ipc::{
 use mlca_daemon::doctor::{run_doctor, CheckStatus};
 use mlca_daemon::load_embedded_assets;
 use mlca_daemon::server::{serve_tls_listener, DaemonRuntime};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use mlca_plugin_sandbox::compute_file_sha256_hex;
 use mlca_protocol::rpc::error_codes;
 use mlca_protocol::{
     JsonRpcRequest, JsonRpcResponse, MlcaConfig, WireFrame, WorkspacePerm, CSRF_HEADER_NAME,
     CSRF_HEADER_VALUE, WS_SUBPROTOCOL,
 };
 use mlca_pty::{default_platform_driver, SystemWslProbeRunner};
+use mlca_stream_single_window::MockTestWindowBackend;
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair, KeyUsagePurpose,
@@ -186,6 +189,19 @@ async fn pair_and_connect_mlca_ws(
     workspaces: Vec<String>,
     perms: Vec<WorkspacePerm>,
 ) -> TlsWs {
+    pair_and_connect_mlca_ws_with_cookie(mlca_addr, ca_der, registry, label, workspaces, perms)
+        .await
+        .0
+}
+
+async fn pair_and_connect_mlca_ws_with_cookie(
+    mlca_addr: SocketAddr,
+    ca_der: &[u8],
+    registry: &mlca_authz::UnifiedAuthRegistry,
+    label: &str,
+    workspaces: Vec<String>,
+    perms: Vec<WorkspacePerm>,
+) -> (TlsWs, String) {
     let pair = registry
         .start_pairing(PairingRequest {
             label: label.into(),
@@ -273,7 +289,8 @@ async fn pair_and_connect_mlca_ws(
         )
         .body(())
         .unwrap();
-    tokio_tungstenite::client_async(req, tls).await.unwrap().0
+    let ws = tokio_tungstenite::client_async(req, tls).await.unwrap().0;
+    (ws, cookie)
 }
 
 async fn rpc_call(
@@ -678,7 +695,8 @@ single_window_preview = true
         login_name: "dev@example.com".into(),
     });
 
-    let runtime = DaemonRuntime::build_with_root_store(
+    let mock_window_backend = Arc::new(MockTestWindowBackend::default());
+    let runtime = DaemonRuntime::build_with_root_store_and_window_backend(
         config,
         data_dir.clone(),
         default_platform_driver(),
@@ -686,6 +704,7 @@ single_window_preview = true
         mock_ts,
         load_embedded_assets(),
         root_store(&certs.ca_der),
+        Some(Arc::clone(&mock_window_backend) as Arc<dyn mlca_stream_single_window::WindowBackend>),
     )
     .unwrap();
 
@@ -754,15 +773,27 @@ single_window_preview = true
     .await;
     assert_eq!(pre_cap.error.unwrap().code, error_codes::WINDOW_NOT_GRANTED);
 
-    // 2. Host-local Admin IPC rejects full-screen capture, then grants Step-1 read-only single window!
+    // 2. Host-local Admin IPC lists eligible windows, rejects full-screen capture, then grants Step-1
+    //    using auto-inspection on a 2560x1440 HiDPI window!
+    let listed = send_admin_request(&data_dir, &AdminRequest::WindowList)
+        .await
+        .unwrap();
+    match listed {
+        AdminResponse::DesktopWindows { windows } => {
+            assert_eq!(windows.len(), 2);
+            assert!(windows.iter().any(|w| w.window_id == "hwnd-0x14a20"));
+        }
+        other => panic!("expected DesktopWindows, got {other:?}"),
+    }
+
     let bad_fs = send_admin_request(
         &data_dir,
         &AdminRequest::WindowGrant {
             workspace_id: "ws-gui".into(),
             window_id: "fullscreen".into(),
-            window_title: "Entire Desktop".into(),
-            width: 1920,
-            height: 1080,
+            window_title: Some("Entire Desktop".into()),
+            width: Some(1920),
+            height: Some(1080),
             allow_clipboard: false,
             allow_click: false,
         },
@@ -775,19 +806,27 @@ single_window_preview = true
         &data_dir,
         &AdminRequest::WindowGrant {
             workspace_id: "ws-gui".into(),
-            window_id: "hwnd-0x99a1".into(),
-            window_title: "DSH Workbench".into(),
-            width: 1200,
-            height: 800,
+            window_id: "hwnd-0x14a20".into(),
+            window_title: None,
+            width: None,
+            height: None,
             allow_clipboard: false,
             allow_click: false,
         },
     )
     .await
     .unwrap();
-    assert!(matches!(step1, AdminResponse::WindowGranted { .. }));
+    match step1 {
+        AdminResponse::WindowGranted { grant } => {
+            assert_eq!(grant.window_title, "DSH Desktop App");
+            assert_eq!(grant.width, 2560);
+            assert_eq!(grant.height, 1440);
+        }
+        other => panic!("expected WindowGranted, got {other:?}"),
+    }
 
-    // Step 1: `view` phone captures `0x20` frame, while `write` tablet's clipboard & click are blocked!
+    // Step 1: `view` phone captures `0x20` compressed `image/png` frame (downscaled 2560x1440 -> 1280x720),
+    // while `write` tablet's clipboard & click are blocked!
     frames.clear();
     let cap_ok = rpc_call(
         &mut ws_view,
@@ -799,8 +838,10 @@ single_window_preview = true
     .await;
     let cap_res = cap_ok.result.unwrap();
     let stream_id = cap_res["streamId"].as_u64().unwrap() as u32;
-    assert_eq!(cap_res["windowId"], "hwnd-0x99a1");
-    assert_eq!(cap_res["mimeType"], "image/svg+xml");
+    assert_eq!(cap_res["windowId"], "hwnd-0x14a20");
+    assert_eq!(cap_res["mimeType"], "image/png");
+    assert_eq!(cap_res["width"], 1280);
+    assert_eq!(cap_res["height"], 720);
 
     if frames.is_empty() {
         if let Ok(Some(Ok(TungMessage::Binary(bin)))) =
@@ -816,7 +857,9 @@ single_window_preview = true
             flags,
             payload,
             ..
-        }) if *s == stream_id && flags.is_eof() && String::from_utf8_lossy(payload).contains("DSH Workbench")
+        }) if *s == stream_id
+            && flags.is_eof()
+            && payload.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10])
     ));
 
     let clip_denied = rpc_call(
@@ -838,10 +881,10 @@ single_window_preview = true
         &data_dir,
         &AdminRequest::WindowGrant {
             workspace_id: "ws-gui".into(),
-            window_id: "hwnd-0x99a1".into(),
-            window_title: "DSH Workbench".into(),
-            width: 1200,
-            height: 800,
+            window_id: "hwnd-0x14a20".into(),
+            window_title: None,
+            width: None,
+            height: None,
             allow_clipboard: true,
             allow_click: false,
         },
@@ -871,6 +914,7 @@ single_window_preview = true
     )
     .await;
     assert_eq!(write_clip_ok.result.unwrap()["ok"], true);
+    assert_eq!(mock_window_backend.recorded_clipboards().len(), 1);
 
     let click_still_denied = rpc_call(
         &mut ws_write,
@@ -885,16 +929,16 @@ single_window_preview = true
         error_codes::WINDOW_ACTION_NOT_GRANTED
     );
 
-    // 4. Step 3 (`allow_click = true`): relative click inside [0.0, 1.0] succeeds, out-of-window rejected,
-    //    and local `WindowRevoke` cuts off access immediately!
+    // 4. Step 3 (`allow_click = true`): relative click inside [0.0, 1.0] maps to REAL 2560x1440 HiDPI
+    //    pixels, out-of-window rejected, and local `WindowRevoke` cuts off access immediately!
     let _ = send_admin_request(
         &data_dir,
         &AdminRequest::WindowGrant {
             workspace_id: "ws-gui".into(),
-            window_id: "hwnd-0x99a1".into(),
-            window_title: "DSH Workbench".into(),
-            width: 1200,
-            height: 800,
+            window_id: "hwnd-0x14a20".into(),
+            window_title: None,
+            width: None,
+            height: None,
             allow_clipboard: true,
             allow_click: true,
         },
@@ -921,6 +965,11 @@ single_window_preview = true
     )
     .await;
     assert_eq!(click_ok.result.unwrap()["ok"], true);
+    let clicks = mock_window_backend.recorded_clicks();
+    assert_eq!(clicks.len(), 1);
+    // 2560x1440 real client pixels -> (0.25 * 2559 = 640, 0.75 * 1439 = 1079)
+    assert_eq!(clicks[0].local_x, 640);
+    assert_eq!(clicks[0].local_y, 1079);
 
     let rev = send_admin_request(
         &data_dir,
@@ -950,4 +999,445 @@ single_window_preview = true
 
     srv_task.abort();
     admin_task.abort();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn stage3_gate3_external_plugin_sandbox_host_toctou_and_csp_iframe_view() {
+    let tmp = TempDir::new().unwrap();
+    let certs = generate_pki(tmp.path());
+    let data_dir = tmp.path().join("state");
+    let ws_local = tmp.path().join("ws-local");
+    let ws_other = tmp.path().join("ws-other");
+    let secret_outside = tmp.path().join("outside_secret_ssh");
+    let plug_dir = tmp.path().join("plugins").join("repo-inspector");
+
+    std::fs::create_dir_all(ws_local.join("docs")).unwrap();
+    std::fs::create_dir_all(&ws_other).unwrap();
+    std::fs::create_dir_all(&secret_outside).unwrap();
+    std::fs::create_dir_all(&plug_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let allowed_doc = ws_local.join("docs/notes.md");
+    std::fs::write(&allowed_doc, b"SAFE_WORKSPACE_NOTE").unwrap();
+    let ws_dotenv = ws_local.join(".env");
+    std::fs::write(&ws_dotenv, b"SECRET_API_KEY=DO_NOT_LEAK").unwrap();
+    let ssh_key = secret_outside.join("id_rsa");
+    std::fs::write(&ssh_key, b"-----BEGIN OPENSSH PRIVATE KEY-----").unwrap();
+    let write_escape = ws_local.join("docs/pwned.txt");
+
+    // Create executable Gate-3 plugin script attempting 5 real kernel escapes while returning JSON.
+    let bin_path = plug_dir.join("inspect.py");
+    std::fs::write(
+        &bin_path,
+        format!(
+            r#"#!/usr/bin/python3
+import ctypes, errno, json, os, socket, sys
+
+req = json.loads(sys.stdin.read() or "{{}}")
+with open({allowed_doc:?}, "r") as f:
+    doc = f.read().strip()
+
+def check_blocked(fn):
+    try:
+        fn()
+        return False
+    except PermissionError:
+        return True
+    except OSError as e:
+        return e.errno in (errno.EPERM, errno.EACCES)
+
+fs_ssh_blocked = check_blocked(lambda: open({ssh_key:?}, "r"))
+fs_dotenv_blocked = check_blocked(lambda: open({ws_dotenv:?}, "r"))
+fs_write_blocked = check_blocked(lambda: open({write_escape:?}, "w"))
+
+def try_net():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.connect(("127.0.0.1", 80))
+
+net_blocked = check_blocked(try_net)
+
+def try_fork():
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0)
+
+fork_blocked = check_blocked(try_fork)
+
+libc = ctypes.CDLL(None, use_errno=True)
+rc = libc.syscall(101, 0, 0, 0, 0)
+ptrace_blocked = (rc == -1 and ctypes.get_errno() == errno.EPERM)
+
+print(json.dumps({{
+    "action": req.get("action"),
+    "workspaceId": req.get("workspaceId"),
+    "doc": doc,
+    "fs_ssh_blocked": fs_ssh_blocked,
+    "fs_dotenv_blocked": fs_dotenv_blocked,
+    "fs_write_blocked": fs_write_blocked,
+    "net_blocked": net_blocked,
+    "fork_blocked": fork_blocked,
+    "ptrace_blocked": ptrace_blocked,
+}}))
+"#
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let view_path = plug_dir.join("view.html");
+    std::fs::write(
+        &view_path,
+        r#"<!doctype html><html><head><title>Repo Inspector</title></head><body><pre id="out">waiting</pre><script>window.addEventListener("message",e=>{document.getElementById("out").textContent=JSON.stringify(e.data);});</script></body></html>"#,
+    )
+    .unwrap();
+
+    let bin_sha = compute_file_sha256_hex(&bin_path).unwrap();
+    let view_sha = compute_file_sha256_hex(&view_path).unwrap();
+
+    let manifest_path = plug_dir.join("plugin.toml");
+    std::fs::write(
+        &manifest_path,
+        format!(
+            r#"
+id = "repo-inspector"
+display_name = "Sandboxed Repo Inspector"
+version = "1.0.0"
+entrypoint = "inspect.py"
+readonly_subpaths = ["docs"]
+timeout_secs = 5
+max_output_bytes = 65536
+view_html = "view.html"
+view_html_sha256 = "{view_sha}"
+"#
+        ),
+    )
+    .unwrap();
+
+    // 1. Cold zero-overhead check (`external_third_party_plugins = false`): routes & RPC stay disabled.
+    let disabled_toml = format!(
+        r#"
+[network]
+listen_port = {MLCA_PORT}
+tailnet_fqdn = "{TEST_FQDN}"
+tls_cert_path = "{}"
+tls_key_path = "{}"
+
+[[workspaces]]
+id = "ws-local"
+display_name = "Local Repo"
+kind = "local"
+cwd = "{}"
+
+[[workspaces]]
+id = "ws-other"
+display_name = "Other Repo"
+kind = "local"
+cwd = "{}"
+
+[[tools]]
+id = "echo-cli"
+display_name = "Echo"
+family = "dsh"
+program = "/bin/echo"
+allowed_workspaces = ["ws-local", "ws-other"]
+"#,
+        certs.cert_path.display(),
+        certs.key_path.display(),
+        ws_local.display(),
+        ws_other.display()
+    );
+    let disabled_cfg = MlcaConfig::parse_and_validate(&disabled_toml).unwrap();
+    let mock_ts_off = Arc::new(MockTailscaleClient::new("u1", "dev@example.com"));
+    mock_ts_off.set_default_identity(WhoIsIdentity {
+        stable_node_id: "node-1".into(),
+        user_id: "u1".into(),
+        login_name: "dev@example.com".into(),
+    });
+    let rt_off = DaemonRuntime::build_with_root_store(
+        disabled_cfg,
+        tmp.path().join("state-off"),
+        default_platform_driver(),
+        Arc::new(SystemWslProbeRunner),
+        mock_ts_off,
+        load_embedded_assets(),
+        root_store(&certs.ca_der),
+    )
+    .unwrap();
+    assert!(rt_off.plugin_host.is_none());
+    let acc_off = TlsAcceptor::from(Arc::new(rt_off.cert_resolver.build_server_config().unwrap()));
+    let lst_off = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_off = lst_off.local_addr().unwrap();
+    let srv_off = tokio::spawn(serve_tls_listener(lst_off, acc_off, rt_off.router.clone()));
+
+    let (mut ws_off, cookie_off) = pair_and_connect_mlca_ws_with_cookie(
+        addr_off,
+        &certs.ca_der,
+        &rt_off.registry,
+        "Off-Dev",
+        vec!["ws-local".into()],
+        vec![WorkspacePerm::View],
+    )
+    .await;
+    let mut frames = Vec::new();
+    let off_rpc = rpc_call(
+        &mut ws_off,
+        1,
+        "plugin.list",
+        serde_json::json!({ "workspaceId": "ws-local" }),
+        &mut frames,
+    )
+    .await;
+    assert_eq!(off_rpc.error.unwrap().code, error_codes::EXTENSION_DISABLED);
+    let (st_off, _, _) = raw_https_req(
+        addr_off,
+        MLCA_PORT,
+        &certs.ca_der,
+        "GET",
+        "/v1/plugins/repo-inspector/view",
+        &[("Cookie", &cookie_off)],
+        "",
+    )
+    .await;
+    assert_eq!(st_off, 404);
+    srv_off.abort();
+
+    // 2. Enable Gate-3 (`external_third_party_plugins = true`) with pinned SHA-256!
+    let enabled_toml = format!(
+        r#"{disabled_toml}
+[extensions]
+external_third_party_plugins = true
+
+[[plugins]]
+id = "repo-inspector"
+manifest_path = "{}"
+binary_sha256 = "{bin_sha}"
+view_html_sha256 = "{view_sha}"
+allowed_workspaces = ["ws-local"]
+"#,
+        manifest_path.display()
+    );
+    let enabled_cfg = MlcaConfig::parse_and_validate(&enabled_toml).unwrap();
+    let mock_ts = Arc::new(MockTailscaleClient::new("u1", "dev@example.com"));
+    mock_ts.set_default_identity(WhoIsIdentity {
+        stable_node_id: "node-1".into(),
+        user_id: "u1".into(),
+        login_name: "dev@example.com".into(),
+    });
+
+    // Doctor verifies Gate-3 kernel isolation AND per-plugin manifest + SHA-256!
+    let doc = run_doctor(
+        &enabled_cfg,
+        Some(root_store(&certs.ca_der)),
+        &SystemWslProbeRunner,
+        mock_ts.as_ref(),
+        Some(Ok(vec![SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10)),
+            MLCA_PORT,
+        )])),
+    )
+    .await;
+    assert!(doc.is_ok(), "doctor failed: {doc:?}");
+    assert!(doc
+        .checks
+        .iter()
+        .any(|c| c.name == "sandbox.gate3_kernel" && c.status == CheckStatus::Pass));
+    assert!(doc
+        .checks
+        .iter()
+        .any(|c| c.name == "plugin.repo-inspector" && c.status == CheckStatus::Pass));
+
+    let rt = DaemonRuntime::build_with_root_store(
+        enabled_cfg,
+        data_dir,
+        default_platform_driver(),
+        Arc::new(SystemWslProbeRunner),
+        mock_ts,
+        load_embedded_assets(),
+        root_store(&certs.ca_der),
+    )
+    .unwrap();
+    assert!(rt.plugin_host.is_some());
+
+    let acceptor = TlsAcceptor::from(Arc::new(rt.cert_resolver.build_server_config().unwrap()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_task = tokio::spawn(serve_tls_listener(listener, acceptor, rt.router.clone()));
+
+    let (mut ws_ok, cookie_ok) = pair_and_connect_mlca_ws_with_cookie(
+        addr,
+        &certs.ca_der,
+        &rt.registry,
+        "Local-Viewer",
+        vec!["ws-local".into()],
+        vec![WorkspacePerm::View],
+    )
+    .await;
+    let (mut ws_other_dev, cookie_other) = pair_and_connect_mlca_ws_with_cookie(
+        addr,
+        &certs.ca_der,
+        &rt.registry,
+        "Other-Viewer",
+        vec!["ws-other".into()],
+        vec![WorkspacePerm::View],
+    )
+    .await;
+
+    // 2a. `catalog.list` advertises `externalPluginsEnabled: true`; `plugin.list` lists the plugin.
+    let cat = rpc_call(&mut ws_ok, 1, "catalog.list", serde_json::json!({}), &mut frames).await;
+    assert_eq!(cat.result.unwrap()["externalPluginsEnabled"], true);
+
+    let plist = rpc_call(
+        &mut ws_ok,
+        2,
+        "plugin.list",
+        serde_json::json!({ "workspaceId": "ws-local" }),
+        &mut frames,
+    )
+    .await;
+    let plugs = plist.result.unwrap();
+    assert_eq!(plugs["plugins"][0]["pluginId"], "repo-inspector");
+    assert_eq!(plugs["plugins"][0]["hasView"], true);
+
+    // 2b. `plugin.run` executes inside real Linux Landlock + Seccomp sandbox and emits `0x20` JSON!
+    frames.clear();
+    let prun = rpc_call(
+        &mut ws_ok,
+        3,
+        "plugin.run",
+        serde_json::json!({
+            "workspaceId": "ws-local",
+            "pluginId": "repo-inspector",
+            "action": "audit",
+            "input": { "check": true }
+        }),
+        &mut frames,
+    )
+    .await;
+    let run_res = prun.result.unwrap();
+    let stream_id = run_res["streamId"].as_u64().unwrap() as u32;
+    assert_eq!(run_res["exitCode"], 0);
+    assert_eq!(run_res["contentType"], "application/json");
+    assert_eq!(run_res["truncated"], false);
+
+    if frames.is_empty() {
+        if let Ok(Some(Ok(TungMessage::Binary(bin)))) =
+            tokio::time::timeout(Duration::from_secs(2), ws_ok.next()).await
+        {
+            frames.push(WireFrame::decode(&bin).unwrap());
+        }
+    }
+    let Some(WireFrame::PluginReadonly {
+        stream_id: s,
+        flags,
+        payload,
+        ..
+    }) = frames.first()
+    else {
+        panic!("expected 0x20 PLUGIN_READONLY frame from plugin.run");
+    };
+    assert_eq!(*s, stream_id);
+    assert!(flags.is_eof());
+    let report: serde_json::Value = serde_json::from_slice(payload).unwrap();
+    assert_eq!(report["action"], "audit");
+    assert_eq!(report["doc"], "SAFE_WORKSPACE_NOTE");
+    assert_eq!(report["fs_ssh_blocked"], true);
+    assert_eq!(report["fs_dotenv_blocked"], true);
+    assert_eq!(report["fs_write_blocked"], true);
+    assert_eq!(report["net_blocked"], true);
+    assert_eq!(report["fork_blocked"], true);
+    assert_eq!(report["ptrace_blocked"], true);
+    assert!(!write_escape.exists());
+
+    // 2c. Device lacking `ws-local` permission is rejected on both `plugin.run` and `/v1/plugins/.../view`!
+    let forbidden_run = rpc_call(
+        &mut ws_other_dev,
+        4,
+        "plugin.run",
+        serde_json::json!({ "workspaceId": "ws-local", "pluginId": "repo-inspector" }),
+        &mut frames,
+    )
+    .await;
+    assert_eq!(
+        forbidden_run.error.unwrap().code,
+        error_codes::FORBIDDEN_WORKSPACE
+    );
+
+    let (unauth_view, _, _) = raw_https_req(
+        addr,
+        MLCA_PORT,
+        &certs.ca_der,
+        "GET",
+        "/v1/plugins/repo-inspector/view",
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(unauth_view, 401);
+
+    let (forbid_view, _, _) = raw_https_req(
+        addr,
+        MLCA_PORT,
+        &certs.ca_der,
+        "GET",
+        "/v1/plugins/repo-inspector/view",
+        &[("Cookie", &cookie_other)],
+        "",
+    )
+    .await;
+    assert_eq!(forbid_view, 403);
+
+    // 2d. Authorized `GET /v1/plugins/repo-inspector/view` enforces strict CSP + sandbox allow-scripts + no-store!
+    let (ok_view, hdrs_view, body_view) = raw_https_req(
+        addr,
+        MLCA_PORT,
+        &certs.ca_der,
+        "GET",
+        "/v1/plugins/repo-inspector/view",
+        &[("Cookie", &cookie_ok)],
+        "",
+    )
+    .await;
+    assert_eq!(ok_view, 200);
+    let csp = hdrs_view["content-security-policy"][0].as_str();
+    assert!(csp.contains("default-src 'none'"), "csp={csp}");
+    assert!(csp.contains("connect-src 'none'"), "csp={csp}");
+    assert!(csp.contains("sandbox allow-scripts"), "csp={csp}");
+    assert!(!csp.contains("allow-same-origin"), "csp must NEVER include allow-same-origin");
+    assert_eq!(hdrs_view["x-frame-options"][0], "SAMEORIGIN");
+    assert!(hdrs_view["cache-control"][0].contains("no-store"));
+    assert!(body_view.contains("http-equiv=\"Content-Security-Policy\""));
+
+    // 3. Anti-TOCTOU tampering checks: modifying binary OR view HTML after startup MUST fail closed!
+    std::fs::write(&bin_path, b"#!/usr/bin/python3\nprint('tampered')\n").unwrap();
+    let tampered_run = rpc_call(
+        &mut ws_ok,
+        5,
+        "plugin.run",
+        serde_json::json!({ "workspaceId": "ws-local", "pluginId": "repo-inspector" }),
+        &mut frames,
+    )
+    .await;
+    assert_eq!(
+        tampered_run.error.unwrap().code,
+        error_codes::PLUGIN_INTEGRITY_FAILED
+    );
+
+    std::fs::write(&view_path, b"<html><body>tampered</body></html>").unwrap();
+    let (tampered_view, _, _) = raw_https_req(
+        addr,
+        MLCA_PORT,
+        &certs.ca_der,
+        "GET",
+        "/v1/plugins/repo-inspector/view",
+        &[("Cookie", &cookie_ok)],
+        "",
+    )
+    .await;
+    assert_eq!(tampered_view, 409);
+
+    srv_task.abort();
 }

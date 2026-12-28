@@ -8,10 +8,11 @@ pub mod frame;
 pub mod rpc;
 
 pub use config::{
-    ConfigError, DshWebBridgeConfig, ExtensionsConfig, HygieneConfig, MlcaConfig, NetworkConfig,
-    NotificationConfig, PrivacyConfig, SecurityConfig, SingleWindowPreviewConfig, ToolConfig,
-    ToolFamily, TranscriptAdapterConfig, WorkspaceConfig, WorkspaceKind, WorkspacePerm,
-    DEFAULT_TRANSCRIPT_MAX_READ_BYTES, DEFAULT_WINDOW_MAX_FRAME_BYTES,
+    ConfigError, DshWebBridgeConfig, ExtensionsConfig, ExternalPluginConfig, HygieneConfig,
+    MlcaConfig, NetworkConfig, NotificationConfig, PrivacyConfig, SecurityConfig,
+    SingleWindowPreviewConfig, ToolConfig, ToolFamily, TranscriptAdapterConfig, WorkspaceConfig,
+    WorkspaceKind, WorkspacePerm, DEFAULT_TRANSCRIPT_MAX_READ_BYTES,
+    DEFAULT_WINDOW_MAX_FRAME_BYTES,
 };
 pub use frame::{
     FrameError, FrameType, InputAckStatus, InputMode, PluginReadonlyFlags, SnapshotFlags,
@@ -22,16 +23,18 @@ pub use frame::{
 };
 pub use rpc::{
     AttentionHint, AuthExpiringSoonParams, AuthSessionUpdatedParams, CatalogListResult,
-    ExitNodeWarning, JsonRpcError, JsonRpcId, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, OkResult, RegisteredTool, RegisteredWorkspace, SessionAcquireWriteParams,
-    SessionAcquireWriteResult, SessionAttachMode, SessionAttachParams, SessionAttachResult,
-    SessionCloseParams, SessionClosedParams, SessionCreateParams, SessionCreateResult,
-    SessionDetachParams, SessionDetachedParams, SessionListResult, SessionReleaseWriteParams,
-    SessionResizeParams, SessionResizeResult, SessionState, SessionSummary, SessionUpdatedParams,
-    TranscriptEntry, TranscriptListParams, TranscriptListResult, TranscriptReadParams,
-    TranscriptReadResult, WindowCaptureParams, WindowCaptureResult, WindowClickButton,
-    WindowClickParams, WindowClipboardParams, WindowGrantSummary, WindowStatusParams,
-    WindowStatusResult, WriteLeaseChangedParams, WriteLeaseInfo, WriterStateWire,
+    DesktopWindowInfo, ExitNodeWarning, JsonRpcError, JsonRpcId, JsonRpcMessage,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, OkResult, PluginListParams,
+    PluginListResult, PluginRunParams, PluginRunResult, PluginSummary, RegisteredTool,
+    RegisteredWorkspace, SessionAcquireWriteParams, SessionAcquireWriteResult, SessionAttachMode,
+    SessionAttachParams, SessionAttachResult, SessionCloseParams, SessionClosedParams,
+    SessionCreateParams, SessionCreateResult, SessionDetachParams, SessionDetachedParams,
+    SessionListResult, SessionReleaseWriteParams, SessionResizeParams, SessionResizeResult,
+    SessionState, SessionSummary, SessionUpdatedParams, TranscriptEntry, TranscriptListParams,
+    TranscriptListResult, TranscriptReadParams, TranscriptReadResult, WindowCaptureParams,
+    WindowCaptureResult, WindowClickButton, WindowClickParams, WindowClipboardParams,
+    WindowGrantSummary, WindowStatusParams, WindowStatusResult, WriteLeaseChangedParams,
+    WriteLeaseInfo, WriterStateWire,
 };
 
 /// WebSocket subprotocol identifier negotiated via `Sec-WebSocket-Protocol`.

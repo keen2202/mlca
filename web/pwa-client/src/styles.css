@@ -307,3 +307,81 @@ button:disabled {
   cursor: pointer;
   color: var(--text);
 }
+
+.modal-card.xlarge {
+  width: min(900px, 96vw);
+  max-height: 92dvh;
+  overflow-y: auto;
+}
+
+.window-stage {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #010409;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  min-height: 220px;
+  max-height: 56vh;
+  overflow: hidden;
+}
+
+.window-stage img {
+  display: block;
+  max-width: 100%;
+  max-height: 55vh;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.window-stage img.click-armed {
+  cursor: crosshair;
+  outline: 2px solid var(--warn);
+}
+
+.window-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.window-action-box {
+  margin-top: 10px;
+  padding: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.window-clipboard-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.window-clipboard-row input {
+  flex: 1 1 auto;
+}
+
+.plugin-iframe-frame {
+  width: 100%;
+  height: 48vh;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #fff;
+}
+
+.plugin-input-row {
+  display: grid;
+  grid-template-columns: 1fr 1.5fr auto;
+  gap: 8px;
+  margin-bottom: 10px;
+}

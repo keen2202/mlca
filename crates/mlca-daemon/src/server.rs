@@ -7,14 +7,20 @@ use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use mlca_adapter_readonly_transcript::ReadonlyTranscriptAdapter;
 use mlca_authn_web::{
     build_router, enumerate_tailscale_bind_addrs, load_default_root_store, AuthWebState,
-    HotReloadCertResolver, StaticAssetStore, TailscaleClient, WebAuthnService,
+    HotReloadCertResolver, PluginViewError, PluginViewProvider, StaticAssetStore, TailscaleClient,
+    WebAuthnService,
 };
 use mlca_authz::{Catalog, UnifiedAuthRegistry};
 use mlca_bridge_dsh_web::DshWebBridge;
 use mlca_notify_status_only::{AbstractStatus, StatusNotifierHandle};
+use mlca_plugin_sandbox::{
+    ExternalPluginHost, PluginHostError, PLUGIN_VIEW_HTTP_CSP,
+};
 use mlca_protocol::MlcaConfig;
 use mlca_pty::{PtyDriver, SessionEvent, SessionManager, WslProbeRunner};
-use mlca_stream_single_window::SingleWindowController;
+use mlca_stream_single_window::{
+    default_native_window_backend, SingleWindowController, WindowBackend,
+};
 #[cfg(any(test, feature = "test-support"))]
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -45,6 +51,26 @@ impl Drop for StatusNotifierRuntime {
     }
 }
 
+struct PluginHostViewBridge(Arc<ExternalPluginHost>);
+
+impl PluginViewProvider for PluginHostViewBridge {
+    fn allowed_workspaces(&self, plugin_id: &str) -> Option<Vec<String>> {
+        self.0.allowed_workspaces_for(plugin_id)
+    }
+
+    fn load_verified_view_html(&self, plugin_id: &str) -> Result<String, PluginViewError> {
+        self.0.load_verified_view_html(plugin_id).map_err(|e| match e {
+            PluginHostError::NotFound(m) => PluginViewError::NotFound(m),
+            PluginHostError::ViewNotDeclared(m) => PluginViewError::ViewNotDeclared(m),
+            other => PluginViewError::IntegrityFailed(other.to_string()),
+        })
+    }
+
+    fn http_csp_header(&self) -> &'static str {
+        PLUGIN_VIEW_HTTP_CSP
+    }
+}
+
 /// Assembled MLCA daemon runtime holding shared auth registry, PTY session manager, TLS resolver, and router.
 pub struct DaemonRuntime {
     pub config: Arc<MlcaConfig>,
@@ -57,6 +83,7 @@ pub struct DaemonRuntime {
     pub status_notifier: Option<Arc<StatusNotifierRuntime>>,
     pub window_controller: Option<Arc<SingleWindowController>>,
     pub dsh_bridge: Option<Arc<DshWebBridge>>,
+    pub plugin_host: Option<Arc<ExternalPluginHost>>,
 }
 
 impl DaemonRuntime {
@@ -85,6 +112,7 @@ impl DaemonRuntime {
             cert_resolver,
             cert_info,
             root_store,
+            None,
         )
     }
 
@@ -98,6 +126,31 @@ impl DaemonRuntime {
         tailscale: Arc<dyn TailscaleClient>,
         assets: StaticAssetStore,
         root_store: Arc<rustls::RootCertStore>,
+    ) -> anyhow::Result<Self> {
+        Self::build_with_root_store_and_window_backend(
+            config,
+            data_dir,
+            driver,
+            wsl_probe,
+            tailscale,
+            assets,
+            root_store,
+            None,
+        )
+    }
+
+    /// Extended constructor allowing automated acceptance harnesses to inject a deterministic
+    /// `WindowBackend` (e.g. `MockTestWindowBackend`) without requiring a live GUI desktop.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_root_store_and_window_backend(
+        config: MlcaConfig,
+        data_dir: PathBuf,
+        driver: Arc<dyn PtyDriver>,
+        wsl_probe: Arc<dyn WslProbeRunner>,
+        tailscale: Arc<dyn TailscaleClient>,
+        assets: StaticAssetStore,
+        root_store: Arc<rustls::RootCertStore>,
+        window_backend_override: Option<Arc<dyn WindowBackend>>,
     ) -> anyhow::Result<Self> {
         let (cert_resolver, cert_info) = HotReloadCertResolver::load_with_roots(
             config.network.tls_cert_path.clone(),
@@ -115,6 +168,7 @@ impl DaemonRuntime {
             cert_resolver,
             cert_info,
             root_store,
+            window_backend_override,
         )
     }
 
@@ -129,6 +183,7 @@ impl DaemonRuntime {
         cert_resolver: Arc<HotReloadCertResolver>,
         cert_info: mlca_authn_web::ValidatedCertInfo,
         root_store: Arc<rustls::RootCertStore>,
+        window_backend_override: Option<Arc<dyn WindowBackend>>,
     ) -> anyhow::Result<Self> {
         info!(
             fqdn = %cert_info.matched_fqdn,
@@ -216,15 +271,28 @@ impl DaemonRuntime {
         };
 
         // Stage 3 Gate-2 Optional Modules (`docs/04 §4.1, §4.3`, `docs/05 §2`):
-        // Cold zero-overhead when disabled (`false`).
+        // Cold zero-overhead when disabled (`false`). Uses real OS native backend in production.
         let window_controller = if config.extensions.single_window_preview {
+            let backend = window_backend_override.unwrap_or_else(default_native_window_backend);
             Some(Arc::new(SingleWindowController::new(
                 config.window_preview.max_frame_bytes,
-                Arc::new(mlca_stream_single_window::SafeHostWindowBackend::default()),
+                backend,
             )))
         } else {
             None
         };
+
+        // Stage 3 Gate-3 External Sandboxed Plugins (`docs/05 §5`):
+        // Cold zero-overhead when disabled (`false`); when enabled, enforces mandatory OS kernel
+        // isolation (`supports_full_gate3_kernel_isolation()`) + startup SHA-256 verification.
+        let plugin_host = if config.extensions.external_third_party_plugins {
+            Some(Arc::new(ExternalPluginHost::load_and_verify(&config)?))
+        } else {
+            None
+        };
+        let plugin_views: Option<Arc<dyn PluginViewProvider>> = plugin_host
+            .as_ref()
+            .map(|h| Arc::new(PluginHostViewBridge(Arc::clone(h))) as Arc<dyn PluginViewProvider>);
 
         let dsh_bridge = if config.extensions.dsh_official_web_forward {
             let dsh_port = config
@@ -259,6 +327,7 @@ impl DaemonRuntime {
             session_manager: Arc::clone(&session_manager),
             transcript_adapter,
             window_controller: window_controller.clone(),
+            plugin_host: plugin_host.clone(),
         });
 
         let auth_web_state = Arc::new(AuthWebState {
@@ -268,6 +337,7 @@ impl DaemonRuntime {
             webauthn,
             assets: Arc::new(assets),
             ws_handler,
+            plugin_views,
         });
         let router = build_router(auth_web_state);
 
@@ -282,6 +352,7 @@ impl DaemonRuntime {
             status_notifier,
             window_controller,
             dsh_bridge,
+            plugin_host,
         })
     }
 

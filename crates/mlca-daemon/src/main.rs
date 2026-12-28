@@ -173,6 +173,12 @@ enum DevicesAction {
 
 #[derive(Subcommand, Debug)]
 enum WindowAction {
+    /// Enumerate eligible non-fullscreen desktop windows on this host
+    List {
+        /// Output JSON array
+        #[arg(long)]
+        json: bool,
+    },
     /// List active host-local single-window preview grants
     Status {
         #[arg(long)]
@@ -182,18 +188,25 @@ enum WindowAction {
     Grant {
         #[arg(long)]
         workspace: String,
+        /// Interactively pick an eligible host window & confirm staged consent on this machine
         #[arg(long)]
-        window_id: String,
+        interactive: bool,
+        /// Target single-window ID from `mlca window list` (required when not using --interactive)
         #[arg(long)]
-        title: String,
-        #[arg(long, default_value_t = 1280)]
-        width: u32,
-        #[arg(long, default_value_t = 800)]
-        height: u32,
-        /// Independent Step-2 local switch: allow bounded clipboard text delivery
+        window_id: Option<String>,
+        /// Optional window title override (auto-queried from OS backend when omitted)
+        #[arg(long)]
+        title: Option<String>,
+        /// Optional client width override (auto-queried from OS backend when omitted)
+        #[arg(long)]
+        width: Option<u32>,
+        /// Optional client height override (auto-queried from OS backend when omitted)
+        #[arg(long)]
+        height: Option<u32>,
+        /// Independent Step-2 local switch: allow bounded clipboard text delivery (never sends Ctrl+V)
         #[arg(long)]
         allow_clipboard: bool,
-        /// Independent Step-3 high-risk local switch: allow window-relative [0.0, 1.0] click
+        /// Independent Step-3 high-risk local switch: allow window-relative [0.0, 1.0] verified click
         #[arg(long)]
         allow_click: bool,
     },
@@ -677,6 +690,37 @@ async fn main() {
             let config = load_config_or_exit(&cfg_path);
             let data_dir = resolve_data_dir(&config, Some(&cfg_path));
             match action {
+                WindowAction::List { json } => {
+                    let windows = match send_admin_request(&data_dir, &AdminRequest::WindowList).await
+                    {
+                        Ok(AdminResponse::DesktopWindows { windows }) => windows,
+                        Ok(AdminResponse::Error { message }) => {
+                            eprintln!("ERROR: {message}");
+                            std::process::exit(1);
+                        }
+                        Err(_) => {
+                            // Allow previewing local windows even before `mlca start` is running.
+                            match mlca_stream_single_window::default_native_window_backend()
+                                .enumerate_windows()
+                            {
+                                Ok(w) => w,
+                                Err(err) => {
+                                    eprintln!("ERROR: {err}");
+                                    std::process::exit(1);
+                                }
+                            }
+                        }
+                        _ => Vec::new(),
+                    };
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&windows).unwrap_or_else(|_| "[]".into())
+                        );
+                    } else {
+                        print_desktop_windows(&windows);
+                    }
+                }
                 WindowAction::Status { json } => {
                     match send_admin_request(&data_dir, &AdminRequest::WindowGrantsList).await {
                         Ok(AdminResponse::WindowGrants { grants }) => {
@@ -719,6 +763,7 @@ async fn main() {
                 }
                 WindowAction::Grant {
                     workspace,
+                    interactive,
                     window_id,
                     title,
                     width,
@@ -726,21 +771,85 @@ async fn main() {
                     allow_clipboard,
                     allow_click,
                 } => {
-                    let req = AdminRequest::WindowGrant {
-                        workspace_id: workspace,
-                        window_id,
-                        window_title: title,
-                        width,
-                        height,
-                        allow_clipboard,
-                        allow_click,
+                    let req = if interactive {
+                        let windows = match send_admin_request(&data_dir, &AdminRequest::WindowList).await {
+                            Ok(AdminResponse::DesktopWindows { windows }) => windows,
+                            Ok(AdminResponse::Error { message }) => {
+                                eprintln!("ERROR: {message}");
+                                std::process::exit(1);
+                            }
+                            Err(err) => {
+                                eprintln!("ERROR: {err}");
+                                std::process::exit(1);
+                            }
+                            _ => Vec::new(),
+                        };
+                        if windows.is_empty() {
+                            eprintln!("ERROR: no eligible non-fullscreen desktop windows found on this host.");
+                            std::process::exit(1);
+                        }
+                        print_desktop_windows(&windows);
+                        let picked = prompt_select_window(&windows);
+                        let final_clipboard = allow_clipboard
+                            || prompt_yes_no(
+                                "Step 2 — Allow controlled host clipboard writes (never sends Ctrl+V)? [y/N]: ",
+                            );
+                        let final_click = allow_click
+                            || prompt_yes_no(
+                                "Step 3 (High Risk) — Allow occlusion-verified relative window clicks? [y/N]: ",
+                            );
+                        let consent_summary = format!(
+                            "Workspace : {workspace}\nWindow    : {} ({}, {}x{}, PID {})\nClipboard : {}\nClick     : {}\n\nAllow remote devices with workspace permission to access ONLY this single window?",
+                            picked.title,
+                            picked.window_id,
+                            picked.width,
+                            picked.height,
+                            picked.pid,
+                            if final_clipboard { "ENABLED (clipboard write only)" } else { "DISABLED" },
+                            if final_click { "ENABLED (verified relative click)" } else { "DISABLED" }
+                        );
+                        match mlca_stream_single_window::confirm_local_physical_consent(&consent_summary) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                println!("Cancelled: host-local physical consent was declined.");
+                                std::process::exit(0);
+                            }
+                            Err(err) => {
+                                eprintln!("ERROR: local consent confirmation failed: {err}");
+                                std::process::exit(1);
+                            }
+                        }
+                        AdminRequest::WindowGrant {
+                            workspace_id: workspace,
+                            window_id: picked.window_id.clone(),
+                            window_title: Some(picked.title.clone()),
+                            width: Some(picked.width),
+                            height: Some(picked.height),
+                            allow_clipboard: final_clipboard,
+                            allow_click: final_click,
+                        }
+                    } else {
+                        let Some(win_id) = window_id else {
+                            eprintln!("ERROR: either --interactive or --window-id <ID> is required");
+                            std::process::exit(2);
+                        };
+                        AdminRequest::WindowGrant {
+                            workspace_id: workspace,
+                            window_id: win_id,
+                            window_title: title,
+                            width,
+                            height,
+                            allow_clipboard,
+                            allow_click,
+                        }
                     };
                     match send_admin_request(&data_dir, &req).await {
                         Ok(AdminResponse::WindowGranted { grant }) => {
                             println!(
-                                "Granted single-window preview for workspace '{}': window='{}' ({}x{}, clipboard={}, click={}).",
+                                "Granted single-window preview for workspace '{}': window='{}' ({:?}, {}x{}, clipboard={}, click={}).",
                                 grant.workspace_id,
                                 grant.window_id,
+                                grant.window_title,
                                 grant.width,
                                 grant.height,
                                 grant.allow_clipboard,
@@ -895,4 +1004,58 @@ fn print_sessions(sessions: &[SessionSummary]) {
             s.session_id, s.workspace_id, s.tool_id, size, state, hint, writer
         );
     }
+}
+
+fn print_desktop_windows(windows: &[mlca_protocol::DesktopWindowInfo]) {
+    if windows.is_empty() {
+        println!("No eligible non-fullscreen desktop windows found.");
+        return;
+    }
+    println!(
+        "{:<4}  {:<16}  {:<11}  {:<8}  TITLE",
+        "#", "WINDOW_ID", "CLIENT_SIZE", "PID"
+    );
+    for (idx, w) in windows.iter().enumerate() {
+        let size = format!("{}x{}", w.width, w.height);
+        println!(
+            "{:<4}  {:<16}  {:<11}  {:<8}  {}",
+            idx + 1,
+            w.window_id,
+            size,
+            w.pid,
+            w.title
+        );
+    }
+}
+
+fn prompt_select_window(
+    windows: &[mlca_protocol::DesktopWindowInfo],
+) -> &mlca_protocol::DesktopWindowInfo {
+    use std::io::Write;
+    loop {
+        print!("Select window number [1-{}]: ", windows.len());
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).is_err() {
+            eprintln!("ERROR: failed to read selection from stdin");
+            std::process::exit(1);
+        }
+        if let Ok(n) = line.trim().parse::<usize>() {
+            if n >= 1 && n <= windows.len() {
+                return &windows[n - 1];
+            }
+        }
+        eprintln!("Invalid choice, please enter a number between 1 and {}.", windows.len());
+    }
+}
+
+fn prompt_yes_no(prompt: &str) -> bool {
+    use std::io::Write;
+    print!("{prompt}");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }

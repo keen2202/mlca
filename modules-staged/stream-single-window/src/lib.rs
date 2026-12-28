@@ -1,24 +1,36 @@
 #![deny(warnings)]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 //! Stage 3 Gate-2B Built-In Module: Single-Window Preview & Staged Local Authorization (`docs/04 §4.3`).
 //!
 //! Security & Physical-Consent Guarantees:
 //! 1. **Zero Silent Remote Start**: Remote WebSocket clients have ZERO API to select a desktop
 //!    window or create a capture grant. Grants can ONLY be issued/updated/revoked via host-local
-//!    Admin IPC (`mlca window grant / status / revoke`).
+//!    Admin IPC (`mlca window list / grant / status / revoke`).
 //! 2. **Single-Window Only (No Full-Screen Capture)**: Pseudo-IDs representing the root desktop,
 //!    monitors, or full screen (`"0"`, `"root"`, `"desktop"`, `"fullscreen"`, `"screen"`, `"all"`)
-//!    are unconditionally rejected.
+//!    are unconditionally rejected, and native Win32/X11 backends reject desktop/root handles.
 //! 3. **Three Independent Host-Local Switches (`docs/04 §4.3`)**:
-//!    - Step 1 (Default): Read-only single-window preview (`0x20 PLUGIN_READONLY` frame), 0 input.
-//!    - Step 2 (`allow_clipboard = true` locally + device `write` perm): Bounded clipboard text.
+//!    - Step 1 (Default): Read-only single-window PNG preview (`0x20 PLUGIN_READONLY` frame), 0 input.
+//!    - Step 2 (`allow_clipboard = true` locally + device `write` perm): Bounded host clipboard text
+//!      ONLY (never auto-sends `Ctrl+V`).
 //!    - Step 3 (`allow_click = true` locally + device `write` perm): Strictly normalized `[0.0, 1.0]`
-//!      window-relative coordinates (never screen-global coordinates).
+//!      window-relative coordinates mapped against live real client dimensions with occlusion verification.
 
+pub mod png_encode;
+
+#[cfg(target_os = "macos")]
+mod os_macos;
+#[cfg(windows)]
+mod os_win32;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod os_x11;
+
+use crate::png_encode::{encode_png_within_budget, RgbImage, DEFAULT_PREVIEW_MAX_EDGE};
 use mlca_protocol::{
-    PluginReadonlyFlags, WindowCaptureResult, WindowClickButton, WindowGrantSummary, WireFrame,
-    DEFAULT_WINDOW_MAX_FRAME_BYTES, MAX_PLUGIN_READONLY_PAYLOAD_BYTES,
+    DesktopWindowInfo, PluginReadonlyFlags, WindowCaptureResult, WindowClickButton,
+    WindowGrantSummary, WireFrame, DEFAULT_WINDOW_MAX_FRAME_BYTES,
+    MAX_PLUGIN_READONLY_PAYLOAD_BYTES,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -31,6 +43,8 @@ const FORBIDDEN_FULLSCREEN_WINDOW_IDS: &[&str] = &[
     "0",
     "0x0",
     "0x00000000",
+    "hwnd-0x0",
+    "x11-0x0",
     "root",
     "desktop",
     "fullscreen",
@@ -99,22 +113,87 @@ pub struct CapturedWindowFrame {
     pub bytes: Vec<u8>,
 }
 
-/// Pluggable host single-window capture & input sink trait.
+/// Pluggable host single-window enumeration, capture & verified input sink trait.
 pub trait WindowBackend: Send + Sync {
+    /// Lists eligible non-fullscreen, visible desktop windows on the host.
+    fn enumerate_windows(&self) -> Result<Vec<DesktopWindowInfo>, String>;
+
+    /// Queries live title and client dimensions for a single non-fullscreen window ID.
+    fn inspect_window(&self, window_id: &str) -> Result<DesktopWindowInfo, String>;
+
+    /// Captures a bounded `image/png` frame of strictly the granted single window.
     fn capture_single_window(
         &self,
         grant: &LocalWindowGrant,
+        max_frame_bytes: usize,
     ) -> Result<CapturedWindowFrame, String>;
 
+    /// Writes bounded UTF-8 text to the host clipboard ONLY (never synthesizes `Ctrl+V`).
     fn deliver_clipboard(&self, grant: &LocalWindowGrant, text: &str) -> Result<(), String>;
 
-    fn deliver_window_click(
+    /// Delivers a verified single-window click using normalized `[0.0, 1.0]` coordinates
+    /// mapped against the window's live real client dimensions.
+    fn deliver_window_click_relative(
         &self,
         grant: &LocalWindowGrant,
-        window_local_x: u32,
-        window_local_y: u32,
+        rel_x: f64,
+        rel_y: f64,
         button: WindowClickButton,
     ) -> Result<(), String>;
+
+    /// Optional lifecycle hook invoked when a workspace's window grant is revoked locally.
+    fn on_grant_revoked(&self, _workspace_id: &str) {}
+}
+
+/// Returns the real OS native single-window backend for the current host platform:
+/// - Windows: Win32 (`EnumWindows` + `PrintWindow` + Win32 Clipboard + occlusion-checked `SendInput`)
+/// - Linux: X11 (`dlopen` `libX11.so.6` + `libXtst.so.6`, Wayland-only fail-closed)
+/// - macOS: CoreGraphics interface reservation (fail-closed)
+pub fn default_native_window_backend() -> Arc<dyn WindowBackend> {
+    #[cfg(windows)]
+    {
+        Arc::new(os_win32::NativeHostWindowBackend)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Arc::new(os_x11::NativeHostWindowBackend::default())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(os_macos::NativeHostWindowBackend)
+    }
+}
+
+/// Reports native single-window backend readiness for `mlca doctor`.
+pub fn describe_native_window_backend() -> (bool, String) {
+    #[cfg(windows)]
+    {
+        os_win32::describe_native_backend()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        os_x11::describe_native_backend()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        os_macos::describe_native_backend()
+    }
+}
+
+/// Performs host-local physical consent confirmation (`MessageBoxW` on Windows, TTY prompt on Linux).
+pub fn confirm_local_physical_consent(summary: &str) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        os_win32::confirm_local_physical_consent(summary)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        os_x11::confirm_local_physical_consent(summary)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        os_macos::confirm_local_physical_consent(summary)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,15 +204,51 @@ pub struct RecordedWindowClick {
     pub button: WindowClickButton,
 }
 
-/// Safe default host window backend rendering a bounded SVG preview card of the granted window
-/// and recording verified clipboard/click actions in memory without scraping arbitrary screens.
-#[derive(Default)]
-pub struct SafeHostWindowBackend {
+/// Deterministic in-memory test backend producing real compressed `image/png` frames and recording
+/// verified clipboard/click actions for automated acceptance suites without requiring a live GUI desktop.
+pub struct MockTestWindowBackend {
+    windows: Mutex<Vec<DesktopWindowInfo>>,
     clipboards: Mutex<Vec<(String, String)>>,
     clicks: Mutex<Vec<RecordedWindowClick>>,
 }
 
-impl SafeHostWindowBackend {
+impl Default for MockTestWindowBackend {
+    fn default() -> Self {
+        Self {
+            windows: Mutex::new(vec![
+                DesktopWindowInfo {
+                    window_id: "hwnd-0x99a1".into(),
+                    title: "DSH Workbench".into(),
+                    width: 1200,
+                    height: 800,
+                    pid: 4242,
+                },
+                DesktopWindowInfo {
+                    window_id: "hwnd-0x14a20".into(),
+                    title: "DSH Desktop App".into(),
+                    width: 2560,
+                    height: 1440,
+                    pid: 5150,
+                },
+            ]),
+            clipboards: Mutex::new(Vec::new()),
+            clicks: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+/// Backwards-compatible type alias for test suites referencing `SafeHostWindowBackend`.
+pub type SafeHostWindowBackend = MockTestWindowBackend;
+
+impl MockTestWindowBackend {
+    pub fn with_windows(windows: Vec<DesktopWindowInfo>) -> Self {
+        Self {
+            windows: Mutex::new(windows),
+            clipboards: Mutex::new(Vec::new()),
+            clicks: Mutex::new(Vec::new()),
+        }
+    }
+
     pub fn recorded_clipboards(&self) -> Vec<(String, String)> {
         self.clipboards.lock().unwrap().clone()
     }
@@ -143,22 +258,62 @@ impl SafeHostWindowBackend {
     }
 }
 
-impl WindowBackend for SafeHostWindowBackend {
+impl WindowBackend for MockTestWindowBackend {
+    fn enumerate_windows(&self) -> Result<Vec<DesktopWindowInfo>, String> {
+        Ok(self.windows.lock().unwrap().clone())
+    }
+
+    fn inspect_window(&self, window_id: &str) -> Result<DesktopWindowInfo, String> {
+        let guard = self.windows.lock().unwrap();
+        guard
+            .iter()
+            .find(|w| w.window_id == window_id)
+            .cloned()
+            .ok_or_else(|| format!("window '{window_id}' not found in test backend"))
+    }
+
     fn capture_single_window(
         &self,
         grant: &LocalWindowGrant,
+        max_frame_bytes: usize,
     ) -> Result<CapturedWindowFrame, String> {
-        let escaped_title = xml_escape(&grant.window_title);
-        let escaped_id = xml_escape(&grant.window_id);
-        let svg = format!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\"><rect width=\"100%\" height=\"100%\" fill=\"#0d1117\"/><text x=\"24\" y=\"42\" fill=\"#e6edf3\" font-family=\"monospace\" font-size=\"16\">MLCA Single-Window Preview: {} ({})</text></svg>",
-            grant.width, grant.height, grant.width, grant.height, escaped_title, escaped_id
-        );
+        let (src_w, src_h) = self
+            .windows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|w| w.window_id == grant.window_id)
+            .map(|w| (w.width, w.height))
+            .unwrap_or((grant.width, grant.height));
+
+        // Synthesize a clean dark UI window surface and encode through the real PNG pipeline
+        // (including proportional downscaling for >1280px HiDPI / 4K windows).
+        let w = src_w.clamp(16, 4096);
+        let h = src_h.clamp(16, 4096);
+        let mut rgb = vec![0u8; (w as usize) * (h as usize) * 3];
+        for y in 0..(h as usize) {
+            let is_header = y < 32;
+            for x in 0..(w as usize) {
+                let idx = (y * (w as usize) + x) * 3;
+                if is_header {
+                    rgb[idx] = 22;
+                    rgb[idx + 1] = 27;
+                    rgb[idx + 2] = 34;
+                } else {
+                    rgb[idx] = 13;
+                    rgb[idx + 1] = 17;
+                    rgb[idx + 2] = 23;
+                }
+            }
+        }
+        let img = RgbImage::new(w, h, rgb)?;
+        let (enc_w, enc_h, png_bytes) =
+            encode_png_within_budget(&img, DEFAULT_PREVIEW_MAX_EDGE, max_frame_bytes)?;
         Ok(CapturedWindowFrame {
-            mime_type: "image/svg+xml".into(),
-            width: grant.width,
-            height: grant.height,
-            bytes: svg.into_bytes(),
+            mime_type: "image/png".into(),
+            width: enc_w,
+            height: enc_h,
+            bytes: png_bytes,
         })
     }
 
@@ -170,37 +325,34 @@ impl WindowBackend for SafeHostWindowBackend {
         Ok(())
     }
 
-    fn deliver_window_click(
+    fn deliver_window_click_relative(
         &self,
         grant: &LocalWindowGrant,
-        window_local_x: u32,
-        window_local_y: u32,
+        rel_x: f64,
+        rel_y: f64,
         button: WindowClickButton,
     ) -> Result<(), String> {
+        // Resolve live real window dimensions (e.g. 2560x1440 HiDPI) rather than downscaled preview size.
+        let (real_w, real_h) = self
+            .windows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|w| w.window_id == grant.window_id)
+            .map(|w| (w.width, w.height))
+            .unwrap_or((grant.width, grant.height));
+        let max_x = real_w.saturating_sub(1);
+        let max_y = real_h.saturating_sub(1);
+        let local_x = ((rel_x * (max_x as f64)).round() as u32).min(max_x);
+        let local_y = ((rel_y * (max_y as f64)).round() as u32).min(max_y);
         self.clicks.lock().unwrap().push(RecordedWindowClick {
             window_id: grant.window_id.clone(),
-            local_x: window_local_x,
-            local_y: window_local_y,
+            local_x,
+            local_y,
             button,
         });
         Ok(())
     }
-}
-
-fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c if !c.is_control() => out.push(c),
-            _ => {}
-        }
-    }
-    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,7 +373,7 @@ impl Default for SingleWindowController {
     fn default() -> Self {
         Self::new(
             DEFAULT_WINDOW_MAX_FRAME_BYTES,
-            Arc::new(SafeHostWindowBackend::default()),
+            default_native_window_backend(),
         )
     }
 }
@@ -239,6 +391,17 @@ impl SingleWindowController {
     // ========================================================================
     // HOST-LOCAL ONLY ADMIN ENTRYPOINTS (Invoked strictly via local Admin IPC)
     // ========================================================================
+
+    pub fn list_host_windows(&self) -> Result<Vec<DesktopWindowInfo>, WindowStreamError> {
+        let raw = self
+            .backend
+            .enumerate_windows()
+            .map_err(WindowStreamError::Backend)?;
+        Ok(raw
+            .into_iter()
+            .filter(|w| validate_single_window_id(&w.window_id).is_ok() && w.width > 0 && w.height > 0)
+            .collect())
+    }
 
     pub fn grant_local_window(
         &self,
@@ -277,12 +440,61 @@ impl SingleWindowController {
         Ok(summary)
     }
 
+    /// Grants a local single window, auto-querying live title/dimensions from the OS backend
+    /// whenever omitted by the local CLI caller (`mlca window grant --window-id ...`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn grant_local_window_auto(
+        &self,
+        workspace_id: String,
+        window_id: String,
+        window_title: Option<String>,
+        width: Option<u32>,
+        height: Option<u32>,
+        allow_clipboard: bool,
+        allow_click: bool,
+    ) -> Result<WindowGrantSummary, WindowStreamError> {
+        validate_single_window_id(&window_id)?;
+        let inspected = if window_title.is_none() || width.is_none() || height.is_none() {
+            Some(
+                self.backend
+                    .inspect_window(&window_id)
+                    .map_err(WindowStreamError::Backend)?,
+            )
+        } else {
+            None
+        };
+        let final_title = window_title
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| inspected.as_ref().map(|i| i.title.clone()))
+            .unwrap_or_else(|| format!("Window {window_id}"));
+        let final_w = width
+            .or_else(|| inspected.as_ref().map(|i| i.width))
+            .unwrap_or(0);
+        let final_h = height
+            .or_else(|| inspected.as_ref().map(|i| i.height))
+            .unwrap_or(0);
+        self.grant_local_window(
+            workspace_id,
+            window_id,
+            final_title,
+            final_w,
+            final_h,
+            allow_clipboard,
+            allow_click,
+        )
+    }
+
     pub fn revoke_local_window(&self, workspace_id: &str) -> bool {
-        self.grants_by_workspace
+        let removed = self
+            .grants_by_workspace
             .write()
             .unwrap()
             .remove(workspace_id)
-            .is_some()
+            .is_some();
+        if removed {
+            self.backend.on_grant_revoked(workspace_id);
+        }
+        removed
     }
 
     pub fn list_local_grants(&self) -> Vec<WindowGrantSummary> {
@@ -309,7 +521,7 @@ impl SingleWindowController {
             .map(LocalWindowGrant::to_summary)
     }
 
-    /// Gate-2B Step 1: Pure read-only single-window frame preview (`0x20 PLUGIN_READONLY`).
+    /// Gate-2B Step 1: Pure read-only single-window PNG preview (`0x20 PLUGIN_READONLY`).
     pub fn remote_capture_frame(
         &self,
         workspace_id: &str,
@@ -324,7 +536,7 @@ impl SingleWindowController {
 
         let frame = self
             .backend
-            .capture_single_window(&grant)
+            .capture_single_window(&grant, self.max_frame_bytes)
             .map_err(WindowStreamError::Backend)?;
         if frame.bytes.len() > self.max_frame_bytes {
             return Err(WindowStreamError::Backend(format!(
@@ -415,13 +627,8 @@ impl SingleWindowController {
             });
         }
 
-        let max_x = grant.width.saturating_sub(1);
-        let max_y = grant.height.saturating_sub(1);
-        let local_x = ((rel_x * (max_x as f64)).round() as u32).min(max_x);
-        let local_y = ((rel_y * (max_y as f64)).round() as u32).min(max_y);
-
         self.backend
-            .deliver_window_click(&grant, local_x, local_y, button)
+            .deliver_window_click_relative(&grant, rel_x, rel_y, button)
             .map_err(WindowStreamError::Backend)
     }
 }
@@ -451,8 +658,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn enforces_three_step_local_grant_ladder_and_blocks_fullscreen_ids() {
-        let backend = Arc::new(SafeHostWindowBackend::default());
+    fn enforces_three_step_local_grant_ladder_png_downscale_and_hidpi_click_mapping() {
+        let backend = Arc::new(MockTestWindowBackend::default());
         let ctrl = SingleWindowController::new(1024 * 1024, backend.clone());
 
         // 0. Before local grant: remote capture/clipboard/click all fail with NoActiveLocalGrant.
@@ -461,8 +668,23 @@ mod tests {
             Err(WindowStreamError::NoActiveLocalGrant("ws-app".into()))
         );
 
+        // Window enumeration returns eligible non-fullscreen windows.
+        let wins = ctrl.list_host_windows().unwrap();
+        assert_eq!(wins.len(), 2);
+
         // Full-screen / root desktop pseudo-IDs are strictly rejected!
-        for forbidden in ["0", "root", "desktop", "FullScreen", "monitor", "all", ""] {
+        for forbidden in [
+            "0",
+            "0x0",
+            "hwnd-0x0",
+            "x11-0x0",
+            "root",
+            "desktop",
+            "FullScreen",
+            "monitor",
+            "all",
+            "",
+        ] {
             assert!(matches!(
                 ctrl.grant_local_window(
                     "ws-app".into(),
@@ -477,20 +699,24 @@ mod tests {
             ));
         }
 
-        // Step 1 (Default): Read-only preview ONLY (`allow_clipboard=false, allow_click=false`).
-        ctrl.grant_local_window(
-            "ws-app".into(),
-            "hwnd-0x14a20".into(),
-            "DSH Desktop App".into(),
-            1000,
-            600,
-            false,
-            false,
-        )
-        .unwrap();
+        // Step 1 (Default): Auto-inspect HiDPI 2560x1440 window (`allow_clipboard=false, allow_click=false`).
+        let g1 = ctrl
+            .grant_local_window_auto("ws-app".into(), "hwnd-0x14a20".into(), None, None, None, false, false)
+            .unwrap();
+        assert_eq!(g1.window_title, "DSH Desktop App");
+        assert_eq!(g1.width, 2560);
+        assert_eq!(g1.height, 1440);
+
         let snap = ctrl.remote_capture_frame("ws-app").unwrap();
         assert_eq!(snap.rpc_result.window_id, "hwnd-0x14a20");
-        assert!(matches!(snap.binary_frame, WireFrame::PluginReadonly { .. }));
+        assert_eq!(snap.rpc_result.mime_type, "image/png");
+        // Downscaled proportionally from 2560x1440 -> 1280x720 PNG preview!
+        assert_eq!(snap.rpc_result.width, 1280);
+        assert_eq!(snap.rpc_result.height, 720);
+        assert!(matches!(
+            &snap.binary_frame,
+            WireFrame::PluginReadonly { payload, .. } if payload.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10])
+        ));
         assert_eq!(
             ctrl.remote_deliver_clipboard("ws-app", "hello"),
             Err(WindowStreamError::ClipboardNotGranted)
@@ -501,16 +727,8 @@ mod tests {
         );
 
         // Step 2: Enable `allow_clipboard = true` ONLY -> clipboard works, click STILL blocked!
-        ctrl.grant_local_window(
-            "ws-app".into(),
-            "hwnd-0x14a20".into(),
-            "DSH Desktop App".into(),
-            1000,
-            600,
-            true,
-            false,
-        )
-        .unwrap();
+        ctrl.grant_local_window_auto("ws-app".into(), "hwnd-0x14a20".into(), None, None, None, true, false)
+            .unwrap();
         ctrl.remote_deliver_clipboard("ws-app", "paste snippet")
             .unwrap();
         assert_eq!(
@@ -518,17 +736,9 @@ mod tests {
             Err(WindowStreamError::ClickNotGranted)
         );
 
-        // Step 3: Enable `allow_click = true` -> relative [0.0, 1.0] click works; out-of-window rejected!
-        ctrl.grant_local_window(
-            "ws-app".into(),
-            "hwnd-0x14a20".into(),
-            "DSH Desktop App".into(),
-            1000,
-            600,
-            true,
-            true,
-        )
-        .unwrap();
+        // Step 3: Enable `allow_click = true` -> relative [0.0, 1.0] click maps to REAL 2560x1440 client coords!
+        ctrl.grant_local_window_auto("ws-app".into(), "hwnd-0x14a20".into(), None, None, None, true, true)
+            .unwrap();
         assert!(matches!(
             ctrl.remote_deliver_click("ws-app", 1.05, 0.5, WindowClickButton::Left),
             Err(WindowStreamError::OutOfWindowBounds { .. })
@@ -548,8 +758,9 @@ mod tests {
         let clicks = backend.recorded_clicks();
         assert_eq!(clicks.len(), 1);
         assert_eq!(clicks[0].window_id, "hwnd-0x14a20");
-        assert_eq!(clicks[0].local_x, 500);
-        assert_eq!(clicks[0].local_y, 300);
+        // Mapped to REAL 2560x1440 client pixels (1280, 720), NOT downscaled 1280x720 preview!
+        assert_eq!(clicks[0].local_x, 1280);
+        assert_eq!(clicks[0].local_y, 720);
 
         // Local revoke immediately drops access.
         assert!(ctrl.revoke_local_window("ws-app"));

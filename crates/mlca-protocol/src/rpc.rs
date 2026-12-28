@@ -26,6 +26,10 @@ pub mod error_codes {
     pub const TRANSCRIPT_NOT_FOUND: i32 = -32014;
     pub const WINDOW_NOT_GRANTED: i32 = -32015;
     pub const WINDOW_ACTION_NOT_GRANTED: i32 = -32016;
+    pub const PLUGIN_NOT_FOUND: i32 = -32017;
+    pub const PLUGIN_INTEGRITY_FAILED: i32 = -32018;
+    pub const PLUGIN_EXECUTION_FAILED: i32 = -32019;
+    pub const PLUGIN_SANDBOX_UNAVAILABLE: i32 = -32020;
 }
 
 /// JSON-RPC 2.0 request/response identifier.
@@ -233,6 +237,9 @@ pub struct CatalogListResult {
     /// Stage 3 Gate-2A separate Web Origin URL for DSH official Web (`https://<fqdn>:<dsh_port>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dsh_web_origin: Option<String>,
+    /// Stage 3 Gate-3 kernel-sandboxed external plugins enabled on this host.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub external_plugins_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -511,6 +518,16 @@ pub enum WindowClickButton {
     Middle,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopWindowInfo {
+    pub window_id: String,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    pub pid: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WindowClickParams {
@@ -519,6 +536,58 @@ pub struct WindowClickParams {
     pub rel_y: f64,
     #[serde(default)]
     pub button: WindowClickButton,
+}
+
+// ============================================================================
+// Stage 3 Gate-3 Kernel-Sandboxed External Third-Party Plugin RPC (`docs/05 §5`)
+// Zero PTY write-back capability: strictly `view`-permission read-only invocation.
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSummary {
+    pub plugin_id: String,
+    pub display_name: String,
+    pub version: String,
+    pub has_view: bool,
+    pub timeout_secs: u64,
+    pub max_output_bytes: usize,
+    pub allowed_workspaces: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PluginListParams {
+    pub workspace_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginListResult {
+    pub workspace_id: String,
+    pub plugins: Vec<PluginSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PluginRunParams {
+    pub workspace_id: String,
+    pub plugin_id: String,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub input: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginRunResult {
+    pub stream_id: u32,
+    pub plugin_id: String,
+    pub exit_code: Option<i32>,
+    pub content_type: String,
+    pub byte_len: usize,
+    pub truncated: bool,
 }
 
 #[cfg(test)]

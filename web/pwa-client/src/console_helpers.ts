@@ -5,6 +5,7 @@ import type {
   RegisteredTool,
   RegisteredWorkspace,
   SessionSummary,
+  WindowGrantSummary,
 } from "./protocol";
 
 export function getManageableWorkspaces(catalog: CatalogListResult | null): RegisteredWorkspace[] {
@@ -121,4 +122,64 @@ export function sessionSwitcherSignature(
       .map((s) => `${s.sessionId}:${s.title}:${s.workspaceId}:${s.attentionHint}:${s.state}`)
       .join(",")
   );
+}
+
+export function canWriteWorkspace(catalog: CatalogListResult | null, workspaceId: string): boolean {
+  if (!catalog || !workspaceId) {
+    return false;
+  }
+  return (catalog.workspaceRoles[workspaceId] ?? []).includes("write");
+}
+
+/** Gate-2B Step 2 visibility: requires BOTH host-local `allowClipboard` AND workspace `write` role. */
+export function canShowWindowClipboard(
+  catalog: CatalogListResult | null,
+  grant: WindowGrantSummary | null
+): boolean {
+  if (!grant || !grant.allowClipboard) {
+    return false;
+  }
+  return canWriteWorkspace(catalog, grant.workspaceId);
+}
+
+/** Gate-2B Step 3 visibility: requires BOTH host-local `allowClick` AND workspace `write` role. */
+export function canShowWindowClick(
+  catalog: CatalogListResult | null,
+  grant: WindowGrantSummary | null
+): boolean {
+  if (!grant || !grant.allowClick) {
+    return false;
+  }
+  return canWriteWorkspace(catalog, grant.workspaceId);
+}
+
+/** Converts pointer event client coordinates over the preview image into normalized [0.0, 1.0] bounds. */
+export function computeNormalizedWindowCoords(
+  clientX: number,
+  clientY: number,
+  rect: { left: number; top: number; width: number; height: number }
+): { relX: number; relY: number } | null {
+  if (rect.width <= 0 || rect.height <= 0) {
+    return null;
+  }
+  const rawX = (clientX - rect.left) / rect.width;
+  const rawY = (clientY - rect.top) / rect.height;
+  if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) {
+    return null;
+  }
+  const relX = Math.round(Math.min(1, Math.max(0, rawX)) * 10000) / 10000;
+  const relY = Math.round(Math.min(1, Math.max(0, rawY)) * 10000) / 10000;
+  return { relX, relY };
+}
+
+/** Formats sandboxed plugin stdout cleanly without executing or evaluating any content. */
+export function formatPluginOutput(text: string, contentType: string): string {
+  if (contentType.includes("json")) {
+    try {
+      return JSON.stringify(JSON.parse(text), null, 2);
+    } catch {
+      return text;
+    }
+  }
+  return text;
 }
