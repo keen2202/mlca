@@ -13,6 +13,9 @@ pub const DEFAULT_BROWSER_IDLE_CLEAR_SECS: u64 = 120;
 pub const DEFAULT_TRANSCRIPT_MAX_READ_BYTES: usize = 256 * 1024;
 pub const MIN_TRANSCRIPT_MAX_READ_BYTES: usize = 1024;
 pub const MAX_TRANSCRIPT_MAX_READ_BYTES: usize = 2 * 1024 * 1024;
+pub const DEFAULT_WINDOW_MAX_FRAME_BYTES: usize = 1024 * 1024;
+pub const MIN_WINDOW_MAX_FRAME_BYTES: usize = 4096;
+pub const MAX_WINDOW_MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 
 /// Workspace-scoped permission roles (`docs/02 §4.1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -120,6 +123,10 @@ pub struct MlcaConfig {
     pub notification: NotificationConfig,
     #[serde(default)]
     pub transcript_adapter: TranscriptAdapterConfig,
+    #[serde(default)]
+    pub dsh_web: DshWebBridgeConfig,
+    #[serde(default)]
+    pub window_preview: SingleWindowPreviewConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,6 +259,8 @@ pub struct ExtensionsConfig {
     pub dsh_official_web_forward: bool,
     #[serde(default)]
     pub single_window_preview: bool,
+    #[serde(default)]
+    pub external_third_party_plugins: bool,
 }
 
 /// Optional configuration for Stage 3 Gate-1 `status_only_notification` (`docs/05 §4`).
@@ -277,6 +286,45 @@ impl Default for TranscriptAdapterConfig {
     fn default() -> Self {
         Self {
             max_read_bytes: DEFAULT_TRANSCRIPT_MAX_READ_BYTES,
+        }
+    }
+}
+
+/// Optional configuration for Stage 3 Gate-2A `dsh_official_web_forward` (`docs/04 §4.1`, `docs/05 §2`).
+/// Enforces a completely separate HTTPS Web Origin (`listen_port != network.listen_port`) and
+/// strict host-loopback upstream (`127.0.0.1:<port>` or `[::1]:<port>`), preserving upstream DSH auth.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DshWebBridgeConfig {
+    #[serde(default)]
+    pub listen_port: Option<u16>,
+    #[serde(default)]
+    pub upstream_addr: Option<String>,
+}
+
+impl DshWebBridgeConfig {
+    pub fn expected_origin(&self, tailnet_fqdn: &str) -> Option<String> {
+        let port = self.listen_port?;
+        if port == 443 {
+            Some(format!("https://{tailnet_fqdn}"))
+        } else {
+            Some(format!("https://{tailnet_fqdn}:{port}"))
+        }
+    }
+}
+
+/// Optional configuration for Stage 3 Gate-2B `single_window_preview` (`docs/04 §4.3`, `docs/05 §2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SingleWindowPreviewConfig {
+    #[serde(default = "default_window_max_frame_bytes")]
+    pub max_frame_bytes: usize,
+}
+
+impl Default for SingleWindowPreviewConfig {
+    fn default() -> Self {
+        Self {
+            max_frame_bytes: DEFAULT_WINDOW_MAX_FRAME_BYTES,
         }
     }
 }
@@ -514,11 +562,12 @@ impl MlcaConfig {
             }
         }
 
-        // 6. Stage 3 Extensions Release Gates (`docs/05 §2–§4`, `docs/06 §1`):
-        // - Gate 1 (`readonly_transcript_adapter`, `status_only_notification`): default false (0 overhead);
-        //   when explicitly enabled, validate strict per-module safety parameters.
-        // - Gate 2 (`dsh_official_web_forward`, `single_window_preview`): remain hard-blocked until
-        //   independent Gate-2 acceptance.
+        // 6. Stage 3 Extensions Release Gates (`docs/05 §2–§5`, `docs/06 §1`):
+        // - Gate 1 (`readonly_transcript_adapter`, `status_only_notification`)
+        // - Gate 2 (`dsh_official_web_forward` [Separate Web Origin + loopback upstream],
+        //           `single_window_preview` [host-local physical grant ladder])
+        // - Gate 3 (`external_third_party_plugins`): remains disallowed at config load until
+        //   per-platform external plugin manifest + kernel sandbox runner is explicitly opened.
         if self.extensions.readonly_transcript_adapter
             && (self.transcript_adapter.max_read_bytes < MIN_TRANSCRIPT_MAX_READ_BYTES
                 || self.transcript_adapter.max_read_bytes > MAX_TRANSCRIPT_MAX_READ_BYTES)
@@ -534,13 +583,22 @@ impl MlcaConfig {
             validate_https_webhook_url(self.notification.webhook_url.as_deref())?;
         }
         if self.extensions.dsh_official_web_forward {
-            return Err(ConfigError::Stage1ExtensionDisallowed(
-                "dsh_official_web_forward",
-            ));
+            validate_dsh_web_bridge(&self.dsh_web, self.network.listen_port)?;
         }
-        if self.extensions.single_window_preview {
+        if self.extensions.single_window_preview
+            && (self.window_preview.max_frame_bytes < MIN_WINDOW_MAX_FRAME_BYTES
+                || self.window_preview.max_frame_bytes > MAX_WINDOW_MAX_FRAME_BYTES)
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "window_preview.max_frame_bytes".into(),
+                reason: format!(
+                    "must be between {MIN_WINDOW_MAX_FRAME_BYTES} and {MAX_WINDOW_MAX_FRAME_BYTES}"
+                ),
+            });
+        }
+        if self.extensions.external_third_party_plugins {
             return Err(ConfigError::Stage1ExtensionDisallowed(
-                "single_window_preview",
+                "external_third_party_plugins",
             ));
         }
 
@@ -694,6 +752,58 @@ fn default_browser_idle_clear_secs() -> u64 {
 fn default_transcript_max_read_bytes() -> usize {
     DEFAULT_TRANSCRIPT_MAX_READ_BYTES
 }
+fn default_window_max_frame_bytes() -> usize {
+    DEFAULT_WINDOW_MAX_FRAME_BYTES
+}
+
+fn validate_dsh_web_bridge(
+    dsh: &DshWebBridgeConfig,
+    mlca_listen_port: u16,
+) -> Result<(), ConfigError> {
+    let Some(port) = dsh.listen_port else {
+        return Err(ConfigError::InvalidValue {
+            field: "dsh_web.listen_port".into(),
+            reason: "required when extensions.dsh_official_web_forward = true".into(),
+        });
+    };
+    if port == 0 {
+        return Err(ConfigError::InvalidValue {
+            field: "dsh_web.listen_port".into(),
+            reason: "must be in 1..=65535".into(),
+        });
+    }
+    if port == mlca_listen_port {
+        return Err(ConfigError::InvalidValue {
+            field: "dsh_web.listen_port".into(),
+            reason: "must differ from network.listen_port to enforce Separate Web Origin isolation (`docs/04 §4.1.3`)".into(),
+        });
+    }
+
+    let Some(raw_up) = dsh.upstream_addr.as_deref() else {
+        return Err(ConfigError::InvalidValue {
+            field: "dsh_web.upstream_addr".into(),
+            reason: "required when extensions.dsh_official_web_forward = true".into(),
+        });
+    };
+    let sock: std::net::SocketAddr = raw_up.parse().map_err(|_| ConfigError::InvalidValue {
+        field: "dsh_web.upstream_addr".into(),
+        reason: "must be a valid loopback SocketAddr (e.g. '127.0.0.1:3000' or '[::1]:3000')"
+            .into(),
+    })?;
+    if !sock.ip().is_loopback() || sock.port() == 0 {
+        return Err(ConfigError::InvalidValue {
+            field: "dsh_web.upstream_addr".into(),
+            reason: "must target a strict host loopback address (127.0.0.1 or ::1)".into(),
+        });
+    }
+    if sock.port() == port {
+        return Err(ConfigError::InvalidValue {
+            field: "dsh_web.upstream_addr".into(),
+            reason: "upstream_addr port must not collide with dsh_web.listen_port".into(),
+        });
+    }
+    Ok(())
+}
 
 fn validate_https_webhook_url(raw: Option<&str>) -> Result<(), ConfigError> {
     let Some(url) = raw else {
@@ -846,17 +956,68 @@ single_window_preview       = false
             Err(ConfigError::PrivilegedExecutionForbidden)
         );
 
-        // Gate-2 extensions remain strictly blocked.
-        let gate2_true = DOCS_06_STANDARD_CONFIG.replace(
+        // Gate-3 external third-party plugins remain blocked at config load.
+        let gate3_true = format!("{DOCS_06_STANDARD_CONFIG}\nexternal_third_party_plugins = true\n");
+        // Insert inside [extensions]
+        let gate3_in_ext = DOCS_06_STANDARD_CONFIG.replace(
+            "single_window_preview       = false",
+            "single_window_preview       = false\nexternal_third_party_plugins = true",
+        );
+        let _ = gate3_true;
+        assert_eq!(
+            MlcaConfig::parse_and_validate(&gate3_in_ext),
+            Err(ConfigError::Stage1ExtensionDisallowed(
+                "external_third_party_plugins"
+            ))
+        );
+
+        // Gate-2A `dsh_official_web_forward = true` enforces Separate Web Origin (`listen_port != network.listen_port`)
+        // and strict loopback `upstream_addr`.
+        let dsh_no_cfg = DOCS_06_STANDARD_CONFIG.replace(
             "dsh_official_web_forward    = false",
             "dsh_official_web_forward    = true",
         );
-        assert_eq!(
-            MlcaConfig::parse_and_validate(&gate2_true),
-            Err(ConfigError::Stage1ExtensionDisallowed(
-                "dsh_official_web_forward"
-            ))
+        assert!(matches!(
+            MlcaConfig::parse_and_validate(&dsh_no_cfg),
+            Err(ConfigError::InvalidValue { field, .. }) if field == "dsh_web.listen_port"
+        ));
+
+        let dsh_same_origin = format!(
+            "{dsh_no_cfg}\n[dsh_web]\nlisten_port = 8443\nupstream_addr = \"127.0.0.1:3000\"\n"
         );
+        assert!(matches!(
+            MlcaConfig::parse_and_validate(&dsh_same_origin),
+            Err(ConfigError::InvalidValue { field, .. }) if field == "dsh_web.listen_port"
+        ));
+
+        let dsh_non_loopback = format!(
+            "{dsh_no_cfg}\n[dsh_web]\nlisten_port = 9443\nupstream_addr = \"192.168.1.50:3000\"\n"
+        );
+        assert!(matches!(
+            MlcaConfig::parse_and_validate(&dsh_non_loopback),
+            Err(ConfigError::InvalidValue { field, .. }) if field == "dsh_web.upstream_addr"
+        ));
+
+        let dsh_valid = format!(
+            "{dsh_no_cfg}\n[dsh_web]\nlisten_port = 9443\nupstream_addr = \"127.0.0.1:3000\"\n"
+        );
+        let parsed_dsh = MlcaConfig::parse_and_validate(&dsh_valid).unwrap();
+        assert!(parsed_dsh.extensions.dsh_official_web_forward);
+        assert_eq!(
+            parsed_dsh
+                .dsh_web
+                .expected_origin(&parsed_dsh.network.tailnet_fqdn)
+                .as_deref(),
+            Some("https://workstation.tailnet-example.ts.net:9443")
+        );
+
+        // Gate-2B `single_window_preview = true` validates cleanly with bounded frame size.
+        let win_valid = DOCS_06_STANDARD_CONFIG.replace(
+            "single_window_preview       = false",
+            "single_window_preview       = true",
+        );
+        let parsed_win = MlcaConfig::parse_and_validate(&win_valid).unwrap();
+        assert!(parsed_win.extensions.single_window_preview);
 
         // Gate-1 `status_only_notification = true` requires a strict `https://` webhook_url.
         let notify_missing_url = DOCS_06_STANDARD_CONFIG.replace(

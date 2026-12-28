@@ -8,6 +8,9 @@ members = [
     "crates/mlca-daemon",
     "modules-staged/notify-status-only",
     "modules-staged/adapter-readonly-transcript",
+    "modules-staged/bridge-dsh-web",
+    "modules-staged/stream-single-window",
+    "modules-staged/plugin-sandbox",
 ]
 
 [workspace.package]
@@ -72,3 +75,6 @@ mlca-authn-web = { path = "crates/mlca-authn-web" }
 mlca-pty = { path = "crates/mlca-pty" }
 mlca-notify-status-only = { path = "modules-staged/notify-status-only" }
 mlca-adapter-readonly-transcript = { path = "modules-staged/adapter-readonly-transcript" }
+mlca-bridge-dsh-web = { path = "modules-staged/bridge-dsh-web" }
+mlca-stream-single-window = { path = "modules-staged/stream-single-window" }
+mlca-plugin-sandbox = { path = "modules-staged/plugin-sandbox" }

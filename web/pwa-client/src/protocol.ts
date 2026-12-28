@@ -12,6 +12,7 @@ export const FrameType = {
   FlowAck: 0x04,
   InputAck: 0x05,
   ControlRpc: 0x10,
+  PluginReadonly: 0x20,
   Ping: 0xfe,
   Pong: 0xff,
 } as const;
@@ -57,6 +58,29 @@ export interface CatalogListResult {
   workspaceRoles: Record<string, Array<"view" | "write" | "manage">>;
   sessionExpiresAtMs: number;
   exitNodeWarning?: ExitNodeWarning;
+  readonlyTranscriptEnabled?: boolean;
+  singleWindowPreviewEnabled?: boolean;
+  dshWebOrigin?: string;
+}
+
+export interface TranscriptEntry {
+  relativePath: string;
+  sizeBytes: number;
+  modifiedUnixMs: number;
+}
+
+export interface TranscriptListResult {
+  workspaceId: string;
+  entries: TranscriptEntry[];
+}
+
+export interface TranscriptReadResult {
+  streamId: number;
+  relativePath: string;
+  byteOffset: number;
+  byteLen: number;
+  totalSizeBytes: number;
+  eof: boolean;
 }
 
 export interface SessionSummary {
@@ -124,6 +148,13 @@ export type DecodedFrame =
   | {
       type: typeof FrameType.ControlRpc;
       json: string;
+    }
+  | {
+      type: typeof FrameType.PluginReadonly;
+      streamId: number;
+      byteOffset: bigint;
+      eof: boolean;
+      payload: Uint8Array;
     }
   | {
       type: typeof FrameType.Ping;
@@ -238,6 +269,22 @@ export function decodeFrame(raw: ArrayBuffer | Uint8Array): DecodedFrame {
       return {
         type: FrameType.ControlRpc,
         json: textDecoder.decode(bytes.subarray(1)),
+      };
+    }
+    case FrameType.PluginReadonly: {
+      if (bytes.length < 14) {
+        throw new Error(`PLUGIN_READONLY too short: ${bytes.length}`);
+      }
+      const flags = view.getUint8(13);
+      if ((flags & ~0x01) !== 0) {
+        throw new Error(`PLUGIN_READONLY invalid flags: 0x${flags.toString(16)}`);
+      }
+      return {
+        type: FrameType.PluginReadonly,
+        streamId: view.getUint32(1, false),
+        byteOffset: view.getBigUint64(5, false),
+        eof: (flags & 0x01) !== 0,
+        payload: bytes.subarray(14),
       };
     }
     case FrameType.Ping: {

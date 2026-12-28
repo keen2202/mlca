@@ -10,9 +10,11 @@ use mlca_authn_web::{
     HotReloadCertResolver, StaticAssetStore, TailscaleClient, WebAuthnService,
 };
 use mlca_authz::{Catalog, UnifiedAuthRegistry};
+use mlca_bridge_dsh_web::DshWebBridge;
 use mlca_notify_status_only::{AbstractStatus, StatusNotifierHandle};
 use mlca_protocol::MlcaConfig;
 use mlca_pty::{PtyDriver, SessionEvent, SessionManager, WslProbeRunner};
+use mlca_stream_single_window::SingleWindowController;
 #[cfg(any(test, feature = "test-support"))]
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -23,7 +25,7 @@ use tokio_rustls::TlsAcceptor;
 use tower::Service;
 use tracing::{info, warn};
 
-use crate::admin_ipc::{cleanup_admin_ipc_endpoint, spawn_admin_ipc_server};
+use crate::admin_ipc::{cleanup_admin_ipc_endpoint, spawn_admin_ipc_server_with_window};
 use crate::ws_session::MlcaWsHandler;
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -53,6 +55,8 @@ pub struct DaemonRuntime {
     pub cert_resolver: Arc<HotReloadCertResolver>,
     pub router: Router,
     pub status_notifier: Option<Arc<StatusNotifierRuntime>>,
+    pub window_controller: Option<Arc<SingleWindowController>>,
+    pub dsh_bridge: Option<Arc<DshWebBridge>>,
 }
 
 impl DaemonRuntime {
@@ -211,6 +215,39 @@ impl DaemonRuntime {
             None
         };
 
+        // Stage 3 Gate-2 Optional Modules (`docs/04 §4.1, §4.3`, `docs/05 §2`):
+        // Cold zero-overhead when disabled (`false`).
+        let window_controller = if config.extensions.single_window_preview {
+            Some(Arc::new(SingleWindowController::new(
+                config.window_preview.max_frame_bytes,
+                Arc::new(mlca_stream_single_window::SafeHostWindowBackend::default()),
+            )))
+        } else {
+            None
+        };
+
+        let dsh_bridge = if config.extensions.dsh_official_web_forward {
+            let dsh_port = config
+                .dsh_web
+                .listen_port
+                .ok_or_else(|| anyhow::anyhow!("missing dsh_web.listen_port"))?;
+            let upstream: std::net::SocketAddr = config
+                .dsh_web
+                .upstream_addr
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("missing dsh_web.upstream_addr"))?
+                .parse()?;
+            Some(DshWebBridge::new(
+                config.network.listen_port,
+                dsh_port,
+                upstream,
+                config.network.allowed_tailscale_users.clone(),
+                Arc::clone(&tailscale),
+            )?)
+        } else {
+            None
+        };
+
         let webauthn = Arc::new(WebAuthnService::new(
             config.network.tailnet_fqdn.clone(),
             config.network.expected_origin(),
@@ -221,6 +258,7 @@ impl DaemonRuntime {
             tailscale: Arc::clone(&tailscale),
             session_manager: Arc::clone(&session_manager),
             transcript_adapter,
+            window_controller: window_controller.clone(),
         });
 
         let auth_web_state = Arc::new(AuthWebState {
@@ -242,6 +280,8 @@ impl DaemonRuntime {
             cert_resolver,
             router,
             status_notifier,
+            window_controller,
+            dsh_bridge,
         })
     }
 
@@ -255,12 +295,17 @@ impl DaemonRuntime {
         let cert_watcher = self
             .cert_resolver
             .spawn_reload_watcher(Duration::from_secs(30));
-        let admin_ipc = spawn_admin_ipc_server(
+        let admin_ipc = spawn_admin_ipc_server_with_window(
             &self.data_dir,
             Arc::clone(&self.config),
             Arc::clone(&self.registry),
             Arc::clone(&self.session_manager),
+            self.window_controller.clone(),
         )?;
+        let _dsh_bridge_handle = match self.dsh_bridge {
+            Some(ref br) => Some(br.spawn_on_tailnet(acceptor.clone()).await?),
+            None => None,
+        };
 
         let mut listeners = Vec::with_capacity(bind_addrs.len());
         for addr in bind_addrs {

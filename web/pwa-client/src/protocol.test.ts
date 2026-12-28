@@ -99,4 +99,24 @@ describe("MLCA Wire Protocol v1 TypeScript Codec", () => {
       timestampMs: 1796659200123n,
     });
   });
+
+  it("decodes 0x20 PLUGIN_READONLY unidirectional 14-byte header and payload", () => {
+    const payload = new TextEncoder().encode("{\"turn\":1}\n");
+    const raw = new Uint8Array(14 + payload.length);
+    const view = new DataView(raw.buffer);
+    view.setUint8(0, 0x20);
+    view.setUint32(1, 7, false);
+    view.setBigUint64(5, 4096n, false);
+    view.setUint8(13, 0x01); // EOF = true
+    raw.set(payload, 14);
+
+    const decoded = decodeFrame(raw);
+    expect(decoded.type).toBe(FrameType.PluginReadonly);
+    if (decoded.type === FrameType.PluginReadonly) {
+      expect(decoded.streamId).toBe(7);
+      expect(decoded.byteOffset).toBe(4096n);
+      expect(decoded.eof).toBe(true);
+      expect(new TextDecoder().decode(decoded.payload)).toBe("{\"turn\":1}\n");
+    }
+  });
 });

@@ -250,6 +250,10 @@ export interface SessionSummary {
 | `session.close` | Client -> Server | 目标工作区 **`manage`** | `{ sessionId }` | 终止托管进程组并清零重置内存 `RingBuffer` 与 `vt100` 屏幕矩阵 |
 | `transcript.list` | Client -> Server | 目标工作区 `view`（且需启用 `readonly_transcript_adapter`） | `{ workspaceId }` | 列出本地工作区内通过 `canonicalize()` 与敏感凭证黑名单过滤的安全只读日志文件 |
 | `transcript.read` | Client -> Server | 目标工作区 `view`（且需启用 `readonly_transcript_adapter`） | `{ workspaceId, relativePath, byteOffset?, maxBytes? }` | 校验符号链接未越界且非敏感凭证文件后，通过 `0x20 PLUGIN_READONLY` 单向帧下发只读切片并返回 `{ streamId, byteOffset, byteLen, totalSizeBytes, eof }` |
+| `window.status` | Client -> Server | 目标工作区 `view`（且需启用 `single_window_preview`） | `{ workspaceId }` | 查询宿主机本地 `mlca window grant` 当前是否对该工作区授予了单窗口预览（无远程开启接口） |
+| `window.capture` | Client -> Server | 目标工作区 `view`（需本机激活单窗口授权） | `{ workspaceId }` | 捕获宿主机本机授权的指定单窗口预览帧，通过 `0x20 PLUGIN_READONLY` 下发并返回尺寸与 MIME 元信息 |
+| `window.clipboard` | Client -> Server | 目标工作区 **`write`**（且本机单独开启 `--allow-clipboard`） | `{ workspaceId, text }` | 向本机授权单窗口投递有界剪贴板纯文本（默认关闭，未勾选本机二次开关时返回 `-32016`） |
+| `window.click` | Client -> Server | 目标工作区 **`write`**（且本机单独开启 `--allow-click`） | `{ workspaceId, relX, relY, button? }` | 在本机授权单窗口内执行严格归一化 `[0.0, 1.0]` 相对坐标点击（禁止全屏或越界坐标） |
 | `auth.expiring_soon` | Server -> Client | 服务端推送 | `{ expiresInSecs }` | 提醒前端在到期断连前引导用户调用 `POST /v1/auth/reassert` 续期 |
 | `auth.session_updated` | Server -> Client | 服务端推送 | `{ sessionExpiresAtMs }` | 在活跃操作顺延 `idle_ttl` 或完成 `reassert` 后同步最新票据截止时间戳 |
 | `catalog.updated` | Server -> Client | 服务端推送 | `CatalogListResult` | 在线更新设备工作区/权限（`mlca devices update`）或检测到 Exit Node 状态变更时即时推送最新可见目录与角色 |

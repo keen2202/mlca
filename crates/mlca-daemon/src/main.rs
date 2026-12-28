@@ -78,6 +78,11 @@ enum Commands {
         #[command(subcommand)]
         action: ConfigAction,
     },
+    /// Host-local physical consent management for Stage 3 single-window preview (`docs/04 §4.3`)
+    Window {
+        #[command(subcommand)]
+        action: WindowAction,
+    },
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy)]
@@ -164,6 +169,39 @@ enum DevicesAction {
     },
     /// Immediately revoke a device and disconnect all its active WebSocket connections
     Revoke { device_id: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum WindowAction {
+    /// List active host-local single-window preview grants
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Grant single-window preview locally on this host (read-only by default; separate flags for clipboard/click)
+    Grant {
+        #[arg(long)]
+        workspace: String,
+        #[arg(long)]
+        window_id: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value_t = 1280)]
+        width: u32,
+        #[arg(long, default_value_t = 800)]
+        height: u32,
+        /// Independent Step-2 local switch: allow bounded clipboard text delivery
+        #[arg(long)]
+        allow_clipboard: bool,
+        /// Independent Step-3 high-risk local switch: allow window-relative [0.0, 1.0] click
+        #[arg(long)]
+        allow_click: bool,
+    },
+    /// Immediately revoke the single-window grant for a workspace
+    Revoke {
+        #[arg(long)]
+        workspace: String,
+    },
 }
 
 #[tokio::main]
@@ -631,6 +669,124 @@ async fn main() {
                         config.tools.len(),
                         config.network.expected_origin()
                     );
+                }
+            }
+        }
+        Commands::Window { action } => {
+            let cfg_path = resolve_config_path(cli.config.as_deref());
+            let config = load_config_or_exit(&cfg_path);
+            let data_dir = resolve_data_dir(&config, Some(&cfg_path));
+            match action {
+                WindowAction::Status { json } => {
+                    match send_admin_request(&data_dir, &AdminRequest::WindowGrantsList).await {
+                        Ok(AdminResponse::WindowGrants { grants }) => {
+                            if json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&grants)
+                                        .unwrap_or_else(|_| "[]".into())
+                                );
+                            } else if grants.is_empty() {
+                                println!("No active host-local single-window grants.");
+                            } else {
+                                for g in grants {
+                                    println!(
+                                        "workspace={} window={} ({:?}, {}x{}) clipboard={} click={}",
+                                        g.workspace_id,
+                                        g.window_id,
+                                        g.window_title,
+                                        g.width,
+                                        g.height,
+                                        g.allow_clipboard,
+                                        g.allow_click
+                                    );
+                                }
+                            }
+                        }
+                        Ok(AdminResponse::Error { message }) => {
+                            eprintln!("ERROR: {message}");
+                            std::process::exit(1);
+                        }
+                        Ok(_) => {
+                            eprintln!("ERROR: unexpected daemon response");
+                            std::process::exit(1);
+                        }
+                        Err(err) => {
+                            eprintln!("ERROR: {err}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                WindowAction::Grant {
+                    workspace,
+                    window_id,
+                    title,
+                    width,
+                    height,
+                    allow_clipboard,
+                    allow_click,
+                } => {
+                    let req = AdminRequest::WindowGrant {
+                        workspace_id: workspace,
+                        window_id,
+                        window_title: title,
+                        width,
+                        height,
+                        allow_clipboard,
+                        allow_click,
+                    };
+                    match send_admin_request(&data_dir, &req).await {
+                        Ok(AdminResponse::WindowGranted { grant }) => {
+                            println!(
+                                "Granted single-window preview for workspace '{}': window='{}' ({}x{}, clipboard={}, click={}).",
+                                grant.workspace_id,
+                                grant.window_id,
+                                grant.width,
+                                grant.height,
+                                grant.allow_clipboard,
+                                grant.allow_click
+                            );
+                        }
+                        Ok(AdminResponse::Error { message }) => {
+                            eprintln!("ERROR: {message}");
+                            std::process::exit(1);
+                        }
+                        Ok(_) => {
+                            eprintln!("ERROR: unexpected daemon response");
+                            std::process::exit(1);
+                        }
+                        Err(err) => {
+                            eprintln!("ERROR: {err}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                WindowAction::Revoke { workspace } => {
+                    let req = AdminRequest::WindowRevoke {
+                        workspace_id: workspace,
+                    };
+                    match send_admin_request(&data_dir, &req).await {
+                        Ok(AdminResponse::WindowRevoked {
+                            workspace_id,
+                            revoked,
+                        }) => {
+                            println!(
+                                "Single-window grant for workspace '{workspace_id}' revoked={revoked}."
+                            );
+                        }
+                        Ok(AdminResponse::Error { message }) => {
+                            eprintln!("ERROR: {message}");
+                            std::process::exit(1);
+                        }
+                        Ok(_) => {
+                            eprintln!("ERROR: unexpected daemon response");
+                            std::process::exit(1);
+                        }
+                        Err(err) => {
+                            eprintln!("ERROR: {err}");
+                            std::process::exit(1);
+                        }
+                    }
                 }
             }
         }

@@ -1,6 +1,7 @@
 use mlca_authz::{PairingCodeInfo, PairingRequest, TrustedDeviceView, UnifiedAuthRegistry};
-use mlca_protocol::{MlcaConfig, SessionSummary, WorkspacePerm};
+use mlca_protocol::{MlcaConfig, SessionSummary, WindowGrantSummary, WorkspacePerm};
 use mlca_pty::SessionManager;
+use mlca_stream_single_window::SingleWindowController;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,6 +40,19 @@ pub enum AdminRequest {
     SessionClose {
         session_id: u32,
     },
+    WindowGrantsList,
+    WindowGrant {
+        workspace_id: String,
+        window_id: String,
+        window_title: String,
+        width: u32,
+        height: u32,
+        allow_clipboard: bool,
+        allow_click: bool,
+    },
+    WindowRevoke {
+        workspace_id: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -66,6 +80,16 @@ pub enum AdminResponse {
     },
     SessionClosed {
         session_id: u32,
+    },
+    WindowGrants {
+        grants: Vec<WindowGrantSummary>,
+    },
+    WindowGranted {
+        grant: WindowGrantSummary,
+    },
+    WindowRevoked {
+        workspace_id: String,
+        revoked: bool,
     },
     Error {
         message: String,
@@ -111,6 +135,7 @@ async fn handle_admin_request(
     config: &MlcaConfig,
     registry: &UnifiedAuthRegistry,
     session_manager: &SessionManager,
+    window_controller: Option<&SingleWindowController>,
     req: AdminRequest,
 ) -> AdminResponse {
     match req {
@@ -190,6 +215,62 @@ async fn handle_admin_request(
                 },
             }
         }
+        AdminRequest::WindowGrantsList => {
+            let Some(wc) = window_controller else {
+                return AdminResponse::Error {
+                    message: "extensions.single_window_preview is disabled on this host".into(),
+                };
+            };
+            AdminResponse::WindowGrants {
+                grants: wc.list_local_grants(),
+            }
+        }
+        AdminRequest::WindowGrant {
+            workspace_id,
+            window_id,
+            window_title,
+            width,
+            height,
+            allow_clipboard,
+            allow_click,
+        } => {
+            let Some(wc) = window_controller else {
+                return AdminResponse::Error {
+                    message: "extensions.single_window_preview is disabled on this host".into(),
+                };
+            };
+            if config.workspace(&workspace_id).is_none() {
+                return AdminResponse::Error {
+                    message: format!("unknown pre-registered workspace '{workspace_id}'"),
+                };
+            }
+            match wc.grant_local_window(
+                workspace_id,
+                window_id,
+                window_title,
+                width,
+                height,
+                allow_clipboard,
+                allow_click,
+            ) {
+                Ok(grant) => AdminResponse::WindowGranted { grant },
+                Err(err) => AdminResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        AdminRequest::WindowRevoke { workspace_id } => {
+            let Some(wc) = window_controller else {
+                return AdminResponse::Error {
+                    message: "extensions.single_window_preview is disabled on this host".into(),
+                };
+            };
+            let revoked = wc.revoke_local_window(&workspace_id);
+            AdminResponse::WindowRevoked {
+                workspace_id,
+                revoked,
+            }
+        }
     }
 }
 
@@ -198,6 +279,7 @@ async fn serve_single_admin_stream<S: AsyncRead + AsyncWrite + Unpin>(
     config: Arc<MlcaConfig>,
     registry: Arc<UnifiedAuthRegistry>,
     session_manager: Arc<SessionManager>,
+    window_controller: Option<Arc<SingleWindowController>>,
 ) {
     let read_res = tokio::time::timeout(ADMIN_IPC_IO_TIMEOUT, async {
         let mut reader = BufReader::new((&mut stream).take(MAX_ADMIN_IPC_LINE_BYTES));
@@ -212,7 +294,16 @@ async fn serve_single_admin_stream<S: AsyncRead + AsyncWrite + Unpin>(
         return;
     }
     let resp = match serde_json::from_str::<AdminRequest>(line.trim()) {
-        Ok(req) => handle_admin_request(&config, &registry, &session_manager, req).await,
+        Ok(req) => {
+            handle_admin_request(
+                &config,
+                &registry,
+                &session_manager,
+                window_controller.as_deref(),
+                req,
+            )
+            .await
+        }
         Err(err) => AdminResponse::Error {
             message: format!("invalid admin IPC request: {err}"),
         },
@@ -247,6 +338,17 @@ pub fn spawn_admin_ipc_server(
     registry: Arc<UnifiedAuthRegistry>,
     session_manager: Arc<SessionManager>,
 ) -> std::io::Result<tokio::task::JoinHandle<()>> {
+    spawn_admin_ipc_server_with_window(data_dir, config, registry, session_manager, None)
+}
+
+/// Spawns the local-only Admin IPC server task including optional Stage 3 host-local window grant control.
+pub fn spawn_admin_ipc_server_with_window(
+    data_dir: &Path,
+    config: Arc<MlcaConfig>,
+    registry: Arc<UnifiedAuthRegistry>,
+    session_manager: Arc<SessionManager>,
+    window_controller: Option<Arc<SingleWindowController>>,
+) -> std::io::Result<tokio::task::JoinHandle<()>> {
     std::fs::create_dir_all(data_dir)?;
     #[cfg(unix)]
     {
@@ -272,8 +374,9 @@ pub fn spawn_admin_ipc_server(
                         let cfg = Arc::clone(&config);
                         let reg = Arc::clone(&registry);
                         let sm = Arc::clone(&session_manager);
+                        let wc = window_controller.clone();
                         tokio::spawn(async move {
-                            serve_single_admin_stream(stream, cfg, reg, sm).await;
+                            serve_single_admin_stream(stream, cfg, reg, sm, wc).await;
                         });
                     }
                     Err(err) => {
@@ -304,8 +407,9 @@ pub fn spawn_admin_ipc_server(
                 let cfg = Arc::clone(&config);
                 let reg = Arc::clone(&registry);
                 let sm = Arc::clone(&session_manager);
+                let wc = window_controller.clone();
                 tokio::spawn(async move {
-                    serve_single_admin_stream(connected, cfg, reg, sm).await;
+                    serve_single_admin_stream(connected, cfg, reg, sm, wc).await;
                 });
                 match win_pipe_acl::create_owner_only_pipe_instance(&pipe_name, false, &owner_sd) {
                     Ok(next) => server = next,

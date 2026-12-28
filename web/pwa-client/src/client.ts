@@ -17,6 +17,8 @@ import {
   InputModeValue,
   ResizeResult,
   SessionSummary,
+  TranscriptListResult,
+  TranscriptReadResult,
   WS_CLOSE_DEVICE_REVOKED,
   WS_CLOSE_SESSION_EXPIRED,
   WS_SUBPROTOCOL,
@@ -91,6 +93,9 @@ export class MlcaClient {
   private lastScreenGen = new Map<number, bigint>();
   // Required wire_seq barrier during `SyncPending` takeover
   private requiredSyncWireSeq = new Map<number, bigint>();
+  // Correlated `0x20 PLUGIN_READONLY` payloads keyed by `streamId` (zero PTY write capability)
+  private readonlyBuffers = new Map<number, Uint8Array>();
+  private readonlyWaiters = new Map<number, (payload: Uint8Array) => void>();
 
   constructor(private readonly callbacks: MlcaClientCallbacks) {}
 
@@ -112,6 +117,8 @@ export class MlcaClient {
       this.lastPtyOffset.clear();
       this.lastScreenGen.clear();
       this.requiredSyncWireSeq.clear();
+      this.readonlyBuffers.clear();
+      this.readonlyWaiters.clear();
     } else {
       this.lastPtyOffset.delete(sessionId);
       this.lastScreenGen.delete(sessionId);
@@ -200,6 +207,8 @@ export class MlcaClient {
     }
     this.pendingRpcs.clear();
     this.pendingInputs.clear();
+    this.readonlyBuffers.clear();
+    this.readonlyWaiters.clear();
   }
 
   private startHeartbeat(): void {
@@ -324,6 +333,40 @@ export class MlcaClient {
     return this.callRpc("session.close", { sessionId });
   }
 
+  transcriptList(workspaceId: string): Promise<TranscriptListResult> {
+    return this.callRpc<TranscriptListResult>("transcript.list", { workspaceId });
+  }
+
+  async transcriptRead(
+    workspaceId: string,
+    relativePath: string,
+    byteOffset = 0,
+    maxBytes = 65536
+  ): Promise<{ meta: TranscriptReadResult; payload: Uint8Array }> {
+    const meta = await this.callRpc<TranscriptReadResult>("transcript.read", {
+      workspaceId,
+      relativePath,
+      byteOffset,
+      maxBytes,
+    });
+    const buffered = this.readonlyBuffers.get(meta.streamId);
+    if (buffered !== undefined) {
+      this.readonlyBuffers.delete(meta.streamId);
+      return { meta, payload: buffered };
+    }
+    const payload = await new Promise<Uint8Array>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        this.readonlyWaiters.delete(meta.streamId);
+        reject(new Error("等待 0x20 只读日志数据帧超时"));
+      }, 3000);
+      this.readonlyWaiters.set(meta.streamId, (bytes) => {
+        window.clearTimeout(timer);
+        resolve(bytes);
+      });
+    });
+    return { meta, payload };
+  }
+
   sendStdin(
     sessionId: number,
     leaseEpoch: number,
@@ -414,6 +457,22 @@ export class MlcaClient {
       }
       case FrameType.ControlRpc: {
         this.handleControlRpc(frame.json);
+        break;
+      }
+      case FrameType.PluginReadonly: {
+        const waiter = this.readonlyWaiters.get(frame.streamId);
+        if (waiter) {
+          this.readonlyWaiters.delete(frame.streamId);
+          waiter(frame.payload);
+        } else {
+          if (this.readonlyBuffers.size >= 16) {
+            const oldestKey = this.readonlyBuffers.keys().next().value;
+            if (oldestKey !== undefined) {
+              this.readonlyBuffers.delete(oldestKey);
+            }
+          }
+          this.readonlyBuffers.set(frame.streamId, frame.payload);
+        }
         break;
       }
       case FrameType.Ping: {

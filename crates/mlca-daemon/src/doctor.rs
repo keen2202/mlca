@@ -448,6 +448,29 @@ pub async fn run_doctor_with_config_path(
         audit_unix_file_permissions(config, cfg_p, &mut checks);
     }
 
+    // 9. Stage 3 Gate-2A DSH Web upstream loopback check (only when enabled) & Gate-3 kernel sandbox status
+    if config.extensions.dsh_official_web_forward {
+        if let Some(ref up) = config.dsh_web.upstream_addr {
+            let origin = config
+                .dsh_web
+                .expected_origin(&config.network.tailnet_fqdn)
+                .unwrap_or_default();
+            checks.push(DoctorCheck {
+                name: "extension.dsh_web_origin".into(),
+                status: CheckStatus::Pass,
+                detail: format!("isolated Web Origin '{origin}' -> loopback '{up}'"),
+            });
+        }
+    }
+
+    if mlca_plugin_sandbox::supports_full_gate3_kernel_isolation() {
+        checks.push(DoctorCheck {
+            name: "sandbox.gate3_kernel".into(),
+            status: CheckStatus::Pass,
+            detail: "Linux Landlock LSM + Seccomp-BPF kernel isolation available".into(),
+        });
+    }
+
     DoctorReport::from_checks(checks)
 }
 

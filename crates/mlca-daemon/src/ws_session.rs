@@ -14,10 +14,12 @@ use mlca_protocol::{
     SessionAttachParams, SessionAttachResult, SessionCloseParams, SessionClosedParams,
     SessionCreateParams, SessionCreateResult, SessionDetachParams, SessionDetachedParams,
     SessionListResult, SessionReleaseWriteParams, SessionResizeParams, SessionResizeResult,
-    TranscriptListParams, TranscriptListResult, TranscriptReadParams, WireFrame, WorkspacePerm,
-    WS_CLOSE_DEVICE_REVOKED, WS_CLOSE_PROTOCOL_VIOLATION, WS_CLOSE_SESSION_EXPIRED,
+    TranscriptListParams, TranscriptListResult, TranscriptReadParams, WindowCaptureParams,
+    WindowClickParams, WindowClipboardParams, WindowStatusParams, WindowStatusResult, WireFrame,
+    WorkspacePerm, WS_CLOSE_DEVICE_REVOKED, WS_CLOSE_PROTOCOL_VIOLATION, WS_CLOSE_SESSION_EXPIRED,
 };
 use mlca_pty::{SessionError, SessionEvent, SessionManager};
+use mlca_stream_single_window::{SingleWindowController, WindowStreamError};
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,6 +38,8 @@ pub struct MlcaWsHandler {
     pub session_manager: Arc<SessionManager>,
     /// `None` when `extensions.readonly_transcript_adapter = false` (cold zero-overhead default).
     pub transcript_adapter: Option<Arc<ReadonlyTranscriptAdapter>>,
+    /// `None` when `extensions.single_window_preview = false` (cold zero-overhead default).
+    pub window_controller: Option<Arc<SingleWindowController>>,
 }
 
 impl WsUpgradeHandler for MlcaWsHandler {
@@ -45,6 +49,7 @@ impl WsUpgradeHandler for MlcaWsHandler {
         let tailscale = Arc::clone(&self.tailscale);
         let session_manager = Arc::clone(&self.session_manager);
         let transcript_adapter = self.transcript_adapter.clone();
+        let window_controller = self.window_controller.clone();
 
         Box::pin(async move {
             run_ws_connection(
@@ -53,6 +58,7 @@ impl WsUpgradeHandler for MlcaWsHandler {
                 tailscale,
                 session_manager,
                 transcript_adapter,
+                window_controller,
                 conn,
                 socket,
             )
@@ -67,6 +73,7 @@ async fn run_ws_connection(
     tailscale: Arc<dyn TailscaleClient>,
     session_manager: Arc<SessionManager>,
     transcript_adapter: Option<Arc<ReadonlyTranscriptAdapter>>,
+    window_controller: Option<Arc<SingleWindowController>>,
     mut conn: ActiveConnectionGuard,
     socket: WebSocket,
 ) {
@@ -170,17 +177,13 @@ async fn run_ws_connection(
                             }
                         }
                         if let Ok(authz) = auth_registry.check_session_live(sid_hash, &device_id) {
-                            let (workspaces, tools, workspace_roles) = auth_registry
-                                .catalog()
-                                .visible_for_device(&authz.allowed_workspaces, &authz.perms);
                             let exit_node_warning = resolve_exit_node_warning(&config, &tailscale).await;
-                            let catalog_res = CatalogListResult {
-                                workspaces,
-                                tools,
-                                workspace_roles,
-                                session_expires_at_ms: authz.expires_at_unix_ms,
+                            let catalog_res = build_catalog_list_result(
+                                &config,
+                                &auth_registry,
+                                &authz,
                                 exit_node_warning,
-                            };
+                            );
                             let notif = JsonRpcNotification::new(
                                 "catalog.updated",
                                 serde_json::to_value(catalog_res).unwrap_or_default(),
@@ -377,6 +380,7 @@ async fn run_ws_connection(
                                     &tailscale,
                                     &session_manager,
                                     transcript_adapter.as_deref(),
+                                    window_controller.as_deref(),
                                     conn_id,
                                     sid_hash,
                                     &device_id,
@@ -442,6 +446,7 @@ async fn handle_rpc_json(
     tailscale: &Arc<dyn TailscaleClient>,
     session_manager: &Arc<SessionManager>,
     transcript_adapter: Option<&ReadonlyTranscriptAdapter>,
+    window_controller: Option<&SingleWindowController>,
     conn_id: u64,
     sid_hash: mlca_authz::SessionIdHash,
     device_id: &str,
@@ -483,17 +488,9 @@ async fn handle_rpc_json(
         "catalog.list" => {
             match auth_registry.check_session_live(sid_hash, device_id) {
                 Ok(authz) => {
-                    let (workspaces, tools, workspace_roles) = auth_registry
-                        .catalog()
-                        .visible_for_device(&authz.allowed_workspaces, &authz.perms);
                     let exit_node_warning = resolve_exit_node_warning(config, tailscale).await;
-                    let res = CatalogListResult {
-                        workspaces,
-                        tools,
-                        workspace_roles,
-                        session_expires_at_ms: authz.expires_at_unix_ms,
-                        exit_node_warning,
-                    };
+                    let res =
+                        build_catalog_list_result(config, auth_registry, &authz, exit_node_warning);
                     Ok(serde_json::to_value(res).unwrap_or_default())
                 }
                 Err(e) => Err(map_authz_error(e)),
@@ -530,16 +527,12 @@ async fn handle_rpc_json(
                         ) {
                             Ok(sess) => {
                                 if exit_node_warning.is_some() {
-                                    let (workspaces, tools, workspace_roles) = auth_registry
-                                        .catalog()
-                                        .visible_for_device(&authz.allowed_workspaces, &authz.perms);
-                                    let catalog_res = CatalogListResult {
-                                        workspaces,
-                                        tools,
-                                        workspace_roles,
-                                        session_expires_at_ms: authz.expires_at_unix_ms,
-                                        exit_node_warning: exit_node_warning.clone(),
-                                    };
+                                    let catalog_res = build_catalog_list_result(
+                                        config,
+                                        auth_registry,
+                                        &authz,
+                                        exit_node_warning.clone(),
+                                    );
                                     let notif = JsonRpcNotification::new(
                                         "catalog.updated",
                                         serde_json::to_value(catalog_res).unwrap_or_default(),
@@ -870,6 +863,146 @@ async fn handle_rpc_json(
                 )),
             }
         }
+        "window.status" => {
+            let Some(wc) = window_controller else {
+                return (
+                    Some(encode_rpc_err(
+                        req.id,
+                        JsonRpcError::with_code_tag(
+                            error_codes::EXTENSION_DISABLED,
+                            "E_EXTENSION_DISABLED",
+                            "single_window_preview is disabled",
+                        ),
+                    )),
+                    false,
+                );
+            };
+            match serde_json::from_value::<WindowStatusParams>(req.params) {
+                Ok(params) => match auth_registry.authorize_workspace(
+                    sid_hash,
+                    device_id,
+                    &params.workspace_id,
+                    WorkspacePerm::View,
+                ) {
+                    Ok(_) => Ok(serde_json::to_value(WindowStatusResult {
+                        active_grant: wc.remote_status(&params.workspace_id),
+                    })
+                    .unwrap_or_default()),
+                    Err(e) => Err(map_authz_error(e)),
+                },
+                Err(e) => Err(JsonRpcError::new(
+                    error_codes::INVALID_PARAMS,
+                    format!("invalid window.status params: {e}"),
+                )),
+            }
+        }
+        "window.capture" => {
+            let Some(wc) = window_controller else {
+                return (
+                    Some(encode_rpc_err(
+                        req.id,
+                        JsonRpcError::with_code_tag(
+                            error_codes::EXTENSION_DISABLED,
+                            "E_EXTENSION_DISABLED",
+                            "single_window_preview is disabled",
+                        ),
+                    )),
+                    false,
+                );
+            };
+            match serde_json::from_value::<WindowCaptureParams>(req.params) {
+                Ok(params) => match auth_registry.authorize_workspace(
+                    sid_hash,
+                    device_id,
+                    &params.workspace_id,
+                    WorkspacePerm::View,
+                ) {
+                    Ok(_) => match wc.remote_capture_frame(&params.workspace_id) {
+                        Ok(chunk) => {
+                            let _ = out_tx.send(chunk.binary_frame);
+                            Ok(serde_json::to_value(chunk.rpc_result).unwrap_or_default())
+                        }
+                        Err(e) => Err(map_window_error(e)),
+                    },
+                    Err(e) => Err(map_authz_error(e)),
+                },
+                Err(e) => Err(JsonRpcError::new(
+                    error_codes::INVALID_PARAMS,
+                    format!("invalid window.capture params: {e}"),
+                )),
+            }
+        }
+        "window.clipboard" => {
+            let Some(wc) = window_controller else {
+                return (
+                    Some(encode_rpc_err(
+                        req.id,
+                        JsonRpcError::with_code_tag(
+                            error_codes::EXTENSION_DISABLED,
+                            "E_EXTENSION_DISABLED",
+                            "single_window_preview is disabled",
+                        ),
+                    )),
+                    false,
+                );
+            };
+            match serde_json::from_value::<WindowClipboardParams>(req.params) {
+                Ok(params) => match auth_registry.authorize_workspace(
+                    sid_hash,
+                    device_id,
+                    &params.workspace_id,
+                    WorkspacePerm::Write,
+                ) {
+                    Ok(_) => match wc.remote_deliver_clipboard(&params.workspace_id, &params.text) {
+                        Ok(()) => Ok(serde_json::to_value(OkResult { ok: true }).unwrap_or_default()),
+                        Err(e) => Err(map_window_error(e)),
+                    },
+                    Err(e) => Err(map_authz_error(e)),
+                },
+                Err(e) => Err(JsonRpcError::new(
+                    error_codes::INVALID_PARAMS,
+                    format!("invalid window.clipboard params: {e}"),
+                )),
+            }
+        }
+        "window.click" => {
+            let Some(wc) = window_controller else {
+                return (
+                    Some(encode_rpc_err(
+                        req.id,
+                        JsonRpcError::with_code_tag(
+                            error_codes::EXTENSION_DISABLED,
+                            "E_EXTENSION_DISABLED",
+                            "single_window_preview is disabled",
+                        ),
+                    )),
+                    false,
+                );
+            };
+            match serde_json::from_value::<WindowClickParams>(req.params) {
+                Ok(params) => match auth_registry.authorize_workspace(
+                    sid_hash,
+                    device_id,
+                    &params.workspace_id,
+                    WorkspacePerm::Write,
+                ) {
+                    Ok(_) => match wc.remote_deliver_click(
+                        &params.workspace_id,
+                        params.rel_x,
+                        params.rel_y,
+                        params.button,
+                    ) {
+                        Ok(()) => Ok(serde_json::to_value(OkResult { ok: true }).unwrap_or_default()),
+                        Err(e) => Err(map_window_error(e)),
+                    },
+                    Err(e) => Err(map_authz_error(e)),
+                },
+                Err(e) => Err(JsonRpcError::new(
+                    error_codes::INVALID_PARAMS,
+                    format!("invalid window.click params: {e}"),
+                )),
+            }
+        }
         other => Err(JsonRpcError::new(
             error_codes::METHOD_NOT_FOUND,
             format!("unknown RPC method '{other}'"),
@@ -886,6 +1019,32 @@ async fn handle_rpc_json(
         }),
         enable_session_events,
     )
+}
+
+fn build_catalog_list_result(
+    config: &MlcaConfig,
+    auth_registry: &UnifiedAuthRegistry,
+    authz: &mlca_authz::EffectiveAuthz,
+    exit_node_warning: Option<ExitNodeWarning>,
+) -> CatalogListResult {
+    let (workspaces, tools, workspace_roles) = auth_registry
+        .catalog()
+        .visible_for_device(&authz.allowed_workspaces, &authz.perms);
+    let dsh_web_origin = if config.extensions.dsh_official_web_forward {
+        config.dsh_web.expected_origin(&config.network.tailnet_fqdn)
+    } else {
+        None
+    };
+    CatalogListResult {
+        workspaces,
+        tools,
+        workspace_roles,
+        session_expires_at_ms: authz.expires_at_unix_ms,
+        exit_node_warning,
+        readonly_transcript_enabled: config.extensions.readonly_transcript_adapter,
+        single_window_preview_enabled: config.extensions.single_window_preview,
+        dsh_web_origin,
+    }
 }
 
 async fn resolve_exit_node_warning(
@@ -971,6 +1130,32 @@ fn map_transcript_error(err: TranscriptError) -> JsonRpcError {
             err.to_string(),
         ),
         TranscriptError::WorkspaceRootUnavailable(_, _) | TranscriptError::Io(_) => {
+            JsonRpcError::new(error_codes::INTERNAL_ERROR, err.to_string())
+        }
+    }
+}
+
+fn map_window_error(err: WindowStreamError) -> JsonRpcError {
+    match err {
+        WindowStreamError::NoActiveLocalGrant(_) => JsonRpcError::with_code_tag(
+            error_codes::WINDOW_NOT_GRANTED,
+            "E_WINDOW_NOT_GRANTED",
+            err.to_string(),
+        ),
+        WindowStreamError::ClipboardNotGranted | WindowStreamError::ClickNotGranted => {
+            JsonRpcError::with_code_tag(
+                error_codes::WINDOW_ACTION_NOT_GRANTED,
+                "E_WINDOW_ACTION_NOT_GRANTED",
+                err.to_string(),
+            )
+        }
+        WindowStreamError::OutOfWindowBounds { .. }
+        | WindowStreamError::InvalidClipboardPayload(_)
+        | WindowStreamError::ForbiddenOrInvalidWindowId(_)
+        | WindowStreamError::InvalidWindowDimensions { .. } => {
+            JsonRpcError::new(error_codes::INVALID_PARAMS, err.to_string())
+        }
+        WindowStreamError::Backend(_) => {
             JsonRpcError::new(error_codes::INTERNAL_ERROR, err.to_string())
         }
     }

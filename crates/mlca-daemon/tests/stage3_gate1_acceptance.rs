@@ -427,19 +427,17 @@ allowed_workspaces = ["ws-default"]
         ws_dir.display()
     );
 
-    // Gate-2 extensions MUST still be rejected at config load time (`docs/05 §2`).
-    let gate2_dsh = format!("{base_toml}\n[extensions]\ndsh_official_web_forward = true\n");
+    // Gate-2A without separate-origin `[dsh_web]` config and Gate-3 `external_third_party_plugins` MUST be rejected.
+    let gate2_incomplete = format!("{base_toml}\n[extensions]\ndsh_official_web_forward = true\n");
+    assert!(matches!(
+        MlcaConfig::parse_and_validate(&gate2_incomplete),
+        Err(ConfigError::InvalidValue { field, .. }) if field == "dsh_web.listen_port"
+    ));
+    let gate3_ext = format!("{base_toml}\n[extensions]\nexternal_third_party_plugins = true\n");
     assert_eq!(
-        MlcaConfig::parse_and_validate(&gate2_dsh),
+        MlcaConfig::parse_and_validate(&gate3_ext),
         Err(ConfigError::Stage1ExtensionDisallowed(
-            "dsh_official_web_forward"
-        ))
-    );
-    let gate2_win = format!("{base_toml}\n[extensions]\nsingle_window_preview = true\n");
-    assert_eq!(
-        MlcaConfig::parse_and_validate(&gate2_win),
-        Err(ConfigError::Stage1ExtensionDisallowed(
-            "single_window_preview"
+            "external_third_party_plugins"
         ))
     );
 

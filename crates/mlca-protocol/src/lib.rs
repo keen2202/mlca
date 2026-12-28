@@ -8,9 +8,10 @@ pub mod frame;
 pub mod rpc;
 
 pub use config::{
-    ConfigError, ExtensionsConfig, HygieneConfig, MlcaConfig, NetworkConfig, NotificationConfig,
-    PrivacyConfig, SecurityConfig, ToolConfig, ToolFamily, TranscriptAdapterConfig,
-    WorkspaceConfig, WorkspaceKind, WorkspacePerm, DEFAULT_TRANSCRIPT_MAX_READ_BYTES,
+    ConfigError, DshWebBridgeConfig, ExtensionsConfig, HygieneConfig, MlcaConfig, NetworkConfig,
+    NotificationConfig, PrivacyConfig, SecurityConfig, SingleWindowPreviewConfig, ToolConfig,
+    ToolFamily, TranscriptAdapterConfig, WorkspaceConfig, WorkspaceKind, WorkspacePerm,
+    DEFAULT_TRANSCRIPT_MAX_READ_BYTES, DEFAULT_WINDOW_MAX_FRAME_BYTES,
 };
 pub use frame::{
     FrameError, FrameType, InputAckStatus, InputMode, PluginReadonlyFlags, SnapshotFlags,
@@ -28,7 +29,9 @@ pub use rpc::{
     SessionDetachParams, SessionDetachedParams, SessionListResult, SessionReleaseWriteParams,
     SessionResizeParams, SessionResizeResult, SessionState, SessionSummary, SessionUpdatedParams,
     TranscriptEntry, TranscriptListParams, TranscriptListResult, TranscriptReadParams,
-    TranscriptReadResult, WriteLeaseChangedParams, WriteLeaseInfo, WriterStateWire,
+    TranscriptReadResult, WindowCaptureParams, WindowCaptureResult, WindowClickButton,
+    WindowClickParams, WindowClipboardParams, WindowGrantSummary, WindowStatusParams,
+    WindowStatusResult, WriteLeaseChangedParams, WriteLeaseInfo, WriterStateWire,
 };
 
 /// WebSocket subprotocol identifier negotiated via `Sec-WebSocket-Protocol`.

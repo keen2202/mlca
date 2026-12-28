@@ -20,6 +20,7 @@ import {
   InputAckStatus,
   InputMode,
   SessionSummary,
+  TranscriptEntry,
   WS_CLOSE_DEVICE_REVOKED,
   WS_CLOSE_SESSION_EXPIRED,
 } from "./protocol";
@@ -37,6 +38,7 @@ import {
 // ZERO persistent browser storage (`localStorage` / `sessionStorage` / `IndexedDB`) is ever accessed.
 
 const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
 
 interface AppState {
   auth: AuthStatus | null;
@@ -55,6 +57,14 @@ interface AppState {
   draftText: string;
   inFlightDraftInputId: number | null;
   showCreateModal: boolean;
+  showTranscriptModal: boolean;
+  transcriptWorkspaceId: string;
+  transcriptEntries: TranscriptEntry[];
+  transcriptPath: string;
+  transcriptContent: string;
+  transcriptNextOffset: number;
+  transcriptEof: boolean;
+  transcriptBusy: boolean;
   privacyHidden: boolean;
 }
 
@@ -75,6 +85,14 @@ const state: AppState = {
   draftText: "",
   inFlightDraftInputId: null,
   showCreateModal: false,
+  showTranscriptModal: false,
+  transcriptWorkspaceId: "",
+  transcriptEntries: [],
+  transcriptPath: "",
+  transcriptContent: "",
+  transcriptNextOffset: 0,
+  transcriptEof: true,
+  transcriptBusy: false,
   privacyHidden: false,
 };
 
@@ -379,6 +397,12 @@ function clearTerminalMemory(): void {
   }
   state.draftText = "";
   state.inFlightDraftInputId = null;
+  state.showTranscriptModal = false;
+  state.transcriptEntries = [];
+  state.transcriptPath = "";
+  state.transcriptContent = "";
+  state.transcriptNextOffset = 0;
+  state.transcriptEof = true;
   const textarea = document.getElementById("draft-textarea") as HTMLTextAreaElement | null;
   if (textarea) textarea.value = "";
 }
@@ -740,6 +764,21 @@ function updateConsoleBanners(): void {
     closeSessBtn.style.display = canClose ? "inline-block" : "none";
   }
 
+  const transcriptBtn = document.getElementById("btn-transcript-viewer") as HTMLButtonElement | null;
+  if (transcriptBtn) {
+    const showTr =
+      state.wsConnected &&
+      Boolean(state.catalog?.readonlyTranscriptEnabled) &&
+      (state.catalog?.workspaces.length ?? 0) > 0;
+    transcriptBtn.style.display = showTr ? "inline-block" : "none";
+  }
+
+  const dshOriginBtn = document.getElementById("btn-dsh-origin") as HTMLButtonElement | null;
+  if (dshOriginBtn) {
+    const hasDsh = state.wsConnected && Boolean(state.catalog?.dshWebOrigin);
+    dshOriginBtn.style.display = hasDsh ? "inline-block" : "none";
+  }
+
   const reconnectBtn = document.getElementById("btn-reconnect") as HTMLButtonElement | null;
   if (reconnectBtn) {
     reconnectBtn.style.display = state.wsConnected ? "none" : "inline-block";
@@ -1025,6 +1064,8 @@ function ensureConsoleMounted(): void {
         <span id="attention-pill" class="pill attention" style="display:none;">可能待查看</span>
         <button id="btn-new-session" style="display:none;">+ 新建会话</button>
         <button class="danger" id="btn-close-session" style="display:none;">关闭会话</button>
+        <button id="btn-transcript-viewer" style="display:none;" title="只读会话日志适配器 (无 PTY 回写权限)">只读日志</button>
+        <button id="btn-dsh-origin" style="display:none;" title="在新独立 Web Origin 标签页打开官方 DSH Web (不代替 DSH 桌面端会话)">DSH Web ↗</button>
         <button id="btn-font-dec" title="缩小字号">A-</button>
         <button id="btn-font-inc" title="放大字号">A+</button>
         <span style="margin-left:auto;color:var(--muted);" id="ttl-label">票据: ${formatRemaining(state.sessionExpiresAtMs)}</span>
@@ -1085,6 +1126,17 @@ function ensureConsoleMounted(): void {
 
   document.getElementById("btn-close-session")?.addEventListener("click", () => {
     void handleCloseActiveSession();
+  });
+
+  document.getElementById("btn-transcript-viewer")?.addEventListener("click", () => {
+    void openTranscriptModal();
+  });
+
+  document.getElementById("btn-dsh-origin")?.addEventListener("click", () => {
+    const originUrl = state.catalog?.dshWebOrigin;
+    if (originUrl && originUrl.startsWith("https://")) {
+      window.open(originUrl, "_blank", "noopener,noreferrer");
+    }
   });
 
   document.getElementById("btn-font-dec")?.addEventListener("click", () => {
@@ -1179,9 +1231,156 @@ async function openCreateSessionModal(): Promise<void> {
   updateConsoleBanners();
 }
 
+async function openTranscriptModal(): Promise<void> {
+  const workspaces = state.catalog?.workspaces ?? [];
+  if (!client.isConnected || !state.catalog?.readonlyTranscriptEnabled || workspaces.length === 0) {
+    return;
+  }
+  state.showCreateModal = false;
+  state.showTranscriptModal = true;
+  state.transcriptWorkspaceId =
+    activeSession()?.workspaceId ?? state.transcriptWorkspaceId ?? workspaces[0].workspaceId;
+  if (!workspaces.some((w) => w.workspaceId === state.transcriptWorkspaceId)) {
+    state.transcriptWorkspaceId = workspaces[0].workspaceId;
+  }
+  state.transcriptEntries = [];
+  state.transcriptPath = "";
+  state.transcriptContent = "";
+  state.transcriptNextOffset = 0;
+  state.transcriptEof = true;
+  renderModalSlot();
+  await loadTranscriptList(state.transcriptWorkspaceId);
+}
+
+async function loadTranscriptList(workspaceId: string): Promise<void> {
+  state.transcriptBusy = true;
+  state.transcriptWorkspaceId = workspaceId;
+  state.transcriptEntries = [];
+  state.transcriptPath = "";
+  state.transcriptContent = "";
+  state.transcriptNextOffset = 0;
+  state.transcriptEof = true;
+  renderModalSlot();
+  try {
+    const res = await client.transcriptList(workspaceId);
+    state.transcriptEntries = res.entries;
+    state.transcriptBusy = false;
+    if (res.entries.length > 0) {
+      await loadTranscriptSlice(res.entries[0].relativePath, 0, true);
+      return;
+    }
+  } catch (err) {
+    state.transcriptBusy = false;
+    state.transcriptContent = `读取只读日志目录失败: ${err instanceof Error ? err.message : String(err)}`;
+  }
+  renderModalSlot();
+}
+
+async function loadTranscriptSlice(
+  relativePath: string,
+  byteOffset: number,
+  reset: boolean
+): Promise<void> {
+  if (!state.transcriptWorkspaceId || !relativePath) return;
+  state.transcriptBusy = true;
+  state.transcriptPath = relativePath;
+  if (reset) {
+    state.transcriptContent = "";
+    state.transcriptNextOffset = 0;
+  }
+  renderModalSlot();
+  try {
+    const { meta, payload } = await client.transcriptRead(
+      state.transcriptWorkspaceId,
+      relativePath,
+      byteOffset,
+      65536
+    );
+    const chunkText = textDecoder.decode(payload);
+    state.transcriptContent = reset ? chunkText : state.transcriptContent + chunkText;
+    state.transcriptNextOffset = meta.byteOffset + meta.byteLen;
+    state.transcriptEof = meta.eof;
+  } catch (err) {
+    state.transcriptContent = `读取被拒绝或失败: ${err instanceof Error ? err.message : String(err)}`;
+    state.transcriptEof = true;
+  } finally {
+    state.transcriptBusy = false;
+    renderModalSlot();
+  }
+}
+
+function renderTranscriptModal(slot: HTMLElement): void {
+  const workspaces = state.catalog?.workspaces ?? [];
+  const wsOpts = workspaces
+    .map((w) => {
+      const sel = w.workspaceId === state.transcriptWorkspaceId ? "selected" : "";
+      return `<option value="${escapeHtml(w.workspaceId)}" ${sel}>${escapeHtml(w.displayName)}</option>`;
+    })
+    .join("");
+  const fileOpts =
+    state.transcriptEntries.length === 0
+      ? `<option value="">（无可见只读日志文件）</option>`
+      : state.transcriptEntries
+          .map((e) => {
+            const sel = e.relativePath === state.transcriptPath ? "selected" : "";
+            return `<option value="${escapeHtml(e.relativePath)}" ${sel}>${escapeHtml(e.relativePath)} (${e.sizeBytes} B)</option>`;
+          })
+          .join("");
+
+  slot.innerHTML = `
+    <div class="modal-backdrop">
+      <div class="modal-card wide">
+        <h2 style="font-size:16px;margin:0 0 8px 0;">内置只读会话日志查看器（0x20 单向帧）</h2>
+        <p style="font-size:12px;color:var(--muted);margin:0 0 12px 0;">
+          仅使用目标工作区 <code>view</code> 权限只读观察文件切片，无任何 PTY 回写句柄且不落盘浏览器缓存；如需输入指令请关闭此面板返回单写者终端。
+        </p>
+        <div class="readonly-controls">
+          <select id="tr-ws-select" aria-label="只读日志工作区">${wsOpts}</select>
+          <select id="tr-file-select" aria-label="只读日志文件">${fileOpts}</select>
+        </div>
+        <pre class="readonly-pre">${escapeHtml(state.transcriptContent || (state.transcriptBusy ? "正在读取只读日志…" : "（空）"))}</pre>
+        <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px;">
+          ${
+            !state.transcriptEof && state.transcriptPath
+              ? `<button id="btn-tr-more" ${state.transcriptBusy ? "disabled" : ""}>继续加载</button>`
+              : ""
+          }
+          <button class="primary" id="btn-tr-close">关闭只读视图</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const wsSel = document.getElementById("tr-ws-select") as HTMLSelectElement | null;
+  wsSel?.addEventListener("change", () => {
+    void loadTranscriptList(wsSel.value);
+  });
+
+  const fileSel = document.getElementById("tr-file-select") as HTMLSelectElement | null;
+  fileSel?.addEventListener("change", () => {
+    if (fileSel.value) {
+      void loadTranscriptSlice(fileSel.value, 0, true);
+    }
+  });
+
+  document.getElementById("btn-tr-more")?.addEventListener("click", () => {
+    void loadTranscriptSlice(state.transcriptPath, state.transcriptNextOffset, false);
+  });
+
+  document.getElementById("btn-tr-close")?.addEventListener("click", () => {
+    state.showTranscriptModal = false;
+    state.transcriptContent = "";
+    renderModalSlot();
+  });
+}
+
 function renderModalSlot(): void {
   const slot = document.getElementById("modal-slot");
   if (!slot) return;
+  if (state.showTranscriptModal) {
+    renderTranscriptModal(slot);
+    return;
+  }
   if (!state.showCreateModal) {
     slot.innerHTML = "";
     return;

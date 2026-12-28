@@ -24,6 +24,8 @@ pub mod error_codes {
     pub const EXTENSION_DISABLED: i32 = -32012;
     pub const TRANSCRIPT_ACCESS_DENIED: i32 = -32013;
     pub const TRANSCRIPT_NOT_FOUND: i32 = -32014;
+    pub const WINDOW_NOT_GRANTED: i32 = -32015;
+    pub const WINDOW_ACTION_NOT_GRANTED: i32 = -32016;
 }
 
 /// JSON-RPC 2.0 request/response identifier.
@@ -208,6 +210,10 @@ pub struct ExitNodeWarning {
     pub message: String,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogListResult {
@@ -218,6 +224,15 @@ pub struct CatalogListResult {
     pub session_expires_at_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_node_warning: Option<ExitNodeWarning>,
+    /// Stage 3 Gate-1 read-only transcript viewer enabled on this host.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub readonly_transcript_enabled: bool,
+    /// Stage 3 Gate-2B single-window preview enabled on this host (still requires host-local grant).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub single_window_preview_enabled: bool,
+    /// Stage 3 Gate-2A separate Web Origin URL for DSH official Web (`https://<fqdn>:<dsh_port>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dsh_web_origin: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -432,6 +447,78 @@ pub struct TranscriptReadResult {
     pub byte_len: usize,
     pub total_size_bytes: u64,
     pub eof: bool,
+}
+
+// ============================================================================
+// Stage 3 Gate-2B Single-Window Preview & Staged Local-Grant RPC (`docs/04 §4.3`)
+// Remote clients CANNOT enable or pick windows; only host-local Admin IPC can grant.
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WindowStatusParams {
+    pub workspace_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowGrantSummary {
+    pub workspace_id: String,
+    pub window_id: String,
+    pub window_title: String,
+    pub width: u32,
+    pub height: u32,
+    pub allow_clipboard: bool,
+    pub allow_click: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowStatusResult {
+    pub active_grant: Option<WindowGrantSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WindowCaptureParams {
+    pub workspace_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowCaptureResult {
+    pub stream_id: u32,
+    pub window_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub mime_type: String,
+    pub byte_len: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WindowClipboardParams {
+    pub workspace_id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowClickButton {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WindowClickParams {
+    pub workspace_id: String,
+    pub rel_x: f64,
+    pub rel_y: f64,
+    #[serde(default)]
+    pub button: WindowClickButton,
 }
 
 #[cfg(test)]

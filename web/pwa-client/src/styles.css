@@ -243,6 +243,33 @@ button:disabled {
   padding: 18px;
 }
 
+.modal-card.wide {
+  width: min(720px, 95vw);
+}
+
+.readonly-controls {
+  display: grid;
+  grid-template-columns: 1fr 1.4fr;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.readonly-pre {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 52vh;
+  overflow: auto;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .privacy-curtain {
   position: fixed;
   inset: 0;

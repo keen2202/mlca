@@ -1,6 +1,6 @@
 # 06 - 渐进式路线图、推荐目录结构与预登记配置规范
 
-本文档按照**“先跑通最小高可信闭环（一个宿主 × 一个 CLI），再逐项实测扩平台与工具覆盖，最后对高阶模块分设独立验收门槛”**的工程节奏，定义 MLCA 的研发路线图（当前阶段一与阶段二核心 Crates、PWA 客户端、阶段三准入门槛一的两个默认关闭内置模块及三套自动化验收套件已编码就绪，正处于真机 Tailnet 实测签收阶段；阶段三准入门槛二/三模块继续硬门禁锁定关闭）、工程目录结构以及宿主机预登记配置文件标准。
+本文档按照**“先跑通最小高可信闭环（一个宿主 × 一个 CLI），再逐项实测扩平台与工具覆盖，最后对高阶模块分设独立验收门槛”**的工程节奏，定义 MLCA 的研发路线图（当前阶段一、阶段二核心 Crates 与 PWA 客户端，以及阶段三 Gate 1/2/3 模块底座与四套自动化端到端验收套件已全部编码就绪，正处于真机 Tailnet 实测签收阶段；所有阶段三扩展默认保持冷态零开销关闭，第三方外部插件入口继续硬门禁锁定）、工程目录结构以及宿主机预登记配置文件标准。
 
 ---
 
@@ -80,16 +80,17 @@ mlca/
 │   ├── mlca-authn-web/               # Layer 0 WhoIs、引导面/业务面路由隔离、WebAuthn、__Host- Cookie + 单次 ws_ticket 与连接期到期器
 │   ├── mlca-authz/                   # 预登记 Catalog 解析、按工作区 view/write/manage 裁决、按设备即时撤销与并发握手互斥锁
 │   ├── mlca-pty/                     # Unix PTY / Windows ConPTY (Overlapped 非阻塞写 + Job Object) + WSL 非 root 预检、vt100 快照渲染栅栏、zeroize RingBuffer
-│   └── mlca-daemon/                  # 守护进程与本地管理 CLI (`mlca start`、`mlca pair`、`mlca devices list/update/revoke`、`mlca sessions list/create/close`、`mlca doctor`、`mlca config init/validate`)
+│   └── mlca-daemon/                  # 守护进程与本地管理 CLI (`mlca start`、`mlca pair`、`mlca devices`、`mlca sessions`、`mlca window`、`mlca doctor`、`mlca config`)
 │
-├── web/                              # === 阶段一 共用 Tailnet 轻量网页端 ===
-│   └── pwa-client/                   # TypeScript + xterm.js 前端 (配对/登录/续期、快照渲染完成确认栅栏、‘未知’输入告警条、手动辅助按键栏)
+├── web/                              # === 阶段一~三 共用 Tailnet 轻量网页端 ===
+│   └── pwa-client/                   # TypeScript + xterm.js 前端 (配对/登录/续期、快照渲染栅栏、‘未知’输入告警条、物理按键栏、按需只读日志抽屉与独立 DSH Origin 外跳)
 │
-└── modules-staged/                   # === 阶段三 按独立准入门槛逐项引入的可选模块 ===
-    ├── adapter-readonly-transcript/  # [Gate 1 已实现 · 默认关闭] 无 mlca-pty/网络依赖、0x20 单向只读会话日志适配器
-    ├── notify-status-only/           # [Gate 1 已实现 · 默认关闭] 物理隔离路径与正文、强制 HTTPS 的纯状态通知模块
-    ├── bridge-dsh-web/               # [Gate 2 待准入] 独立 Web Origin、保留上游鉴权的 DSH 官方 Web 受控接入模块
-    ├── stream-single-window/         # [Gate 2 待准入] 本机当面授权只读画面预览 + 独立授权剪贴板/点击模块
+└── modules-staged/                   # === 阶段三 按独立准入门槛逐项引入的可选模块 (全部默认关闭 · 0 冷态开销) ===
+    ├── adapter-readonly-transcript/  # [Gate 1 已实现] 无 mlca-pty/网络依赖、0x20 单向只读会话日志适配器
+    ├── notify-status-only/           # [Gate 1 已实现] 物理隔离路径与正文、强制 HTTPS 的纯状态通知模块
+    ├── bridge-dsh-web/               # [Gate 2A 已实现] 独立 HTTPS 端口 Origin、剥离 MLCA Cookie、保留 DSH 上游鉴权的 HTTP/WS 转发桥
+    ├── stream-single-window/         # [Gate 2B 已实现] 本机 `mlca window grant` 物理授权、禁全屏、只读预览/剪贴板/相对坐标点击三级开关模块
+    ├── plugin-sandbox/               # [Gate 3 沙箱底座已实现] Linux Landlock ABI v7 + Seccomp-BPF / Win JobObject (ACTIVE_PROCESS=1) 强制沙箱与逃逸拦截套件
     └── native-app/                   # [独立路线] 独立鉴权设计的跨端原生客户端工程
 ```
 
@@ -161,4 +162,9 @@ single_window_preview       = false
 # 可选：当 extensions.readonly_transcript_adapter = true 时限制单次只读切片大小 (默认 262144 = 256 KiB)
 # [transcript_adapter]
 # max_read_bytes = 262144
+
+# 可选：当 extensions.dsh_official_web_forward = true 时必填独立 HTTPS 端口 (!= network.listen_port) 与本机环回上游
+# [dsh_web]
+# listen_port   = 9443
+# upstream_addr = "127.0.0.1:3000"
 ```

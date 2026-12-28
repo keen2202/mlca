@@ -1,0 +1,21 @@
+[package]
+name = "mlca-bridge-dsh-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+http.workspace = true
+hyper = { workspace = true, features = ["client", "http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio", "http1", "server-auto"] }
+mlca-authn-web.workspace = true
+mlca-protocol.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+mlca-authn-web = { path = "../../crates/mlca-authn-web", features = ["test-support"] }
+rcgen.workspace = true
+rustls.workspace = true
