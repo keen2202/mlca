@@ -4,6 +4,7 @@ export const WS_SUBPROTOCOL = "mlca.v1";
 export const WS_CLOSE_DEVICE_REVOKED = 4401;
 export const WS_CLOSE_SESSION_EXPIRED = 4403;
 export const WS_CLOSE_PROTOCOL_VIOLATION = 4408;
+export const MAX_DISPLAY_PAYLOAD_BYTES = 8 * 1024 * 1024;
 
 export const FrameType = {
   PtyStdout: 0x01,

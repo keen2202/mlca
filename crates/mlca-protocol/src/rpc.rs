@@ -277,6 +277,9 @@ pub struct SessionAttachParams {
     pub view_cols: Option<u16>,
     #[serde(default)]
     pub view_rows: Option<u16>,
+    /// Optional capability flag opting into RFC 8878 Zstd-compressed `0x03 SCREEN_SNAPSHOT` frames.
+    #[serde(default)]
+    pub accept_zstd: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +308,9 @@ pub struct SessionAcquireWriteParams {
     pub session_id: u32,
     pub cols: u16,
     pub rows: u16,
+    /// Optional capability flag opting into RFC 8878 Zstd-compressed `0x03 SCREEN_SNAPSHOT` frames.
+    #[serde(default)]
+    pub accept_zstd: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

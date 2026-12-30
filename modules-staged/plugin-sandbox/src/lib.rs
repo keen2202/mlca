@@ -8,7 +8,7 @@
 //! subprocess/ptrace restrictions are active and verified (fail-closed).
 //!
 //! Platform Enforcement Implemented Here:
-//! - **Linux (`x86_64`)**:
+//! - **Linux (`x86_64` / `aarch64`)**:
 //!   1. `RLIMIT_CORE = 0`, `PR_SET_DUMPABLE = 0`, `PR_SET_PDEATHSIG(SIGKILL)`, `PR_SET_NO_NEW_PRIVS = 1`.
 //!   2. **Filesystem & TCP Network (`Landlock LSM` ABI v1–v7)**: Deny-by-default ruleset over all
 //!      supported `LANDLOCK_ACCESS_FS_*` rights (and `LANDLOCK_ACCESS_NET_BIND_TCP | CONNECT_TCP` on
@@ -43,18 +43,27 @@ pub use manifest::{
 };
 
 #[cfg_attr(
-    not(all(target_os = "linux", target_arch = "x86_64")),
+    not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )),
     allow(unused_imports)
 )]
 use std::io::{Read, Write};
 use std::path::PathBuf;
 #[cfg_attr(
-    not(all(target_os = "linux", target_arch = "x86_64")),
+    not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )),
     allow(unused_imports)
 )]
 use std::process::{Command, Stdio};
 #[cfg_attr(
-    not(all(target_os = "linux", target_arch = "x86_64")),
+    not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )),
     allow(unused_imports)
 )]
 use std::time::{Duration, Instant};
@@ -94,7 +103,10 @@ pub struct SandboxedOutput {
 /// Probes whether the current OS kernel supports all three mandatory Gate-3 kernel barriers
 /// (filesystem white-list MAC, network socket denial, and subprocess/ptrace denial).
 pub fn supports_full_gate3_kernel_isolation() -> bool {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     {
         linux_sandbox::probe_landlock_abi() >= 1
     }
@@ -109,7 +121,10 @@ pub fn supports_full_gate3_kernel_isolation() -> bool {
     #[cfg(all(
         not(windows),
         not(target_os = "macos"),
-        not(all(target_os = "linux", target_arch = "x86_64"))
+        not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))
     ))]
     {
         false
@@ -118,18 +133,24 @@ pub fn supports_full_gate3_kernel_isolation() -> bool {
 
 /// Human-readable status description of Gate-3 kernel sandbox readiness for `mlca doctor`.
 pub fn describe_gate3_kernel_sandbox() -> (bool, String) {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     {
         let abi = linux_sandbox::probe_landlock_abi();
+        let arch = std::env::consts::ARCH;
         if abi >= 1 {
             (
                 true,
-                format!("Linux Landlock LSM (ABI v{abi}) + Seccomp-BPF kernel isolation ready"),
+                format!(
+                    "Linux ({arch}) Landlock LSM (ABI v{abi}) + Seccomp-BPF kernel isolation ready"
+                ),
             )
         } else {
             (
                 false,
-                "Linux Landlock LSM unavailable in running kernel (fail-closed)".into(),
+                format!("Linux ({arch}) Landlock LSM unavailable in running kernel (fail-closed)"),
             )
         }
     }
@@ -154,7 +175,10 @@ pub fn describe_gate3_kernel_sandbox() -> (bool, String) {
     #[cfg(all(
         not(windows),
         not(target_os = "macos"),
-        not(all(target_os = "linux", target_arch = "x86_64"))
+        not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))
     ))]
     {
         (
@@ -191,7 +215,10 @@ pub fn run_sandboxed_plugin(
         canon_ro.push(c);
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     {
         linux_sandbox::exec_linux_sandboxed(policy, &canon_ro, stdin_payload)
     }
@@ -209,7 +236,10 @@ pub fn run_sandboxed_plugin(
     #[cfg(all(
         not(windows),
         not(target_os = "macos"),
-        not(all(target_os = "linux", target_arch = "x86_64"))
+        not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))
     ))]
     {
         let _ = (&canon_ro, stdin_payload);
@@ -220,7 +250,10 @@ pub fn run_sandboxed_plugin(
 }
 
 #[cfg_attr(
-    not(all(target_os = "linux", target_arch = "x86_64")),
+    not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )),
     allow(dead_code)
 )]
 pub(crate) fn wait_child_with_pipes_and_timeout(
@@ -284,13 +317,171 @@ pub(crate) fn wait_child_with_pipes_and_timeout(
     })
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+/// Architecture-parameterized Linux Seccomp-BPF filter builder (compiled across all targets
+/// so deterministic cBPF VM unit tests verify both `x86_64` and `aarch64` syscall policies).
+pub mod seccomp_bpf {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(C)]
+    pub struct ClassicBpfInsn {
+        pub code: u16,
+        pub jt: u8,
+        pub jf: u8,
+        pub k: u32,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum LinuxSeccompArch {
+        X86_64,
+        Aarch64,
+    }
+
+    pub const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+    pub const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
+    pub const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+
+    pub const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+    pub const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
+    pub const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+
+    pub const LINUX_EPERM: u32 = 1;
+    pub const LINUX_ENOSYS: u32 = 38;
+    pub const LINUX_CLONE_THREAD: u32 = 0x0001_0000;
+
+    pub const BPF_LD: u16 = 0x00;
+    pub const BPF_W: u16 = 0x00;
+    pub const BPF_ABS: u16 = 0x20;
+    pub const BPF_JMP: u16 = 0x05;
+    pub const BPF_JEQ: u16 = 0x10;
+    pub const BPF_JGE: u16 = 0x30;
+    pub const BPF_JSET: u16 = 0x40;
+    pub const BPF_K: u16 = 0x00;
+    pub const BPF_RET: u16 = 0x06;
+
+    /// Blocked `x86_64` syscalls (`<asm/unistd_64.h>`) returning `EPERM`.
+    pub const BLOCKED_SYSCALLS_X86_64: &[u32] = &[
+        41,  // socket
+        42,  // connect
+        43,  // accept
+        44,  // sendto
+        45,  // recvfrom
+        46,  // sendmsg
+        47,  // recvmsg
+        49,  // bind
+        50,  // listen
+        53,  // socketpair
+        288, // accept4
+        299, // recvmmsg
+        307, // sendmmsg
+        57,  // fork
+        58,  // vfork
+        101, // ptrace
+        310, // process_vm_readv
+        311, // process_vm_writev
+        246, // kexec_load
+        320, // kexec_file_load
+        298, // perf_event_open
+        321, // bpf
+        323, // userfaultfd
+        304, // open_by_handle_at
+        425, // io_uring_setup
+    ];
+
+    /// Blocked `aarch64` syscalls (`<asm-generic/unistd.h>`) returning `EPERM`.
+    pub const BLOCKED_SYSCALLS_AARCH64: &[u32] = &[
+        198, // socket
+        199, // socketpair
+        200, // bind
+        201, // listen
+        202, // accept
+        203, // connect
+        206, // sendto
+        207, // recvfrom
+        211, // sendmsg
+        212, // recvmsg
+        242, // accept4
+        243, // recvmmsg
+        269, // sendmmsg
+        117, // ptrace
+        270, // process_vm_readv
+        271, // process_vm_writev
+        104, // kexec_load
+        294, // kexec_file_load
+        241, // perf_event_open
+        280, // bpf
+        282, // userfaultfd
+        265, // open_by_handle_at
+        425, // io_uring_setup
+    ];
+
+    pub fn build_linux_seccomp_filter(arch: LinuxSeccompArch) -> Vec<ClassicBpfInsn> {
+        let ret_eperm = SECCOMP_RET_ERRNO | LINUX_EPERM;
+        let ret_enosys = SECCOMP_RET_ERRNO | LINUX_ENOSYS;
+
+        let stmt = |code: u16, k: u32| ClassicBpfInsn {
+            code,
+            jt: 0,
+            jf: 0,
+            k,
+        };
+        let jump = |code: u16, k: u32, jt: u8, jf: u8| ClassicBpfInsn { code, jt, jf, k };
+
+        let (expected_audit_arch, sys_clone, blocked_syscalls) = match arch {
+            LinuxSeccompArch::X86_64 => (AUDIT_ARCH_X86_64, 56u32, BLOCKED_SYSCALLS_X86_64),
+            LinuxSeccompArch::Aarch64 => (AUDIT_ARCH_AARCH64, 220u32, BLOCKED_SYSCALLS_AARCH64),
+        };
+
+        let mut insns = Vec::with_capacity(80);
+
+        // 1. Validate syscall ABI architecture (`offset 4` in `seccomp_data`).
+        insns.push(stmt(BPF_LD | BPF_W | BPF_ABS, 4));
+        insns.push(jump(BPF_JMP | BPF_JEQ | BPF_K, expected_audit_arch, 1, 0));
+        insns.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
+
+        // 2. Load syscall number `nr` (`offset 0` in `seccomp_data`).
+        insns.push(stmt(BPF_LD | BPF_W | BPF_ABS, 0));
+
+        // 2b. On `x86_64`, block `__X32_SYSCALL_BIT` (`nr >= 0x4000_0000`) ABI confusion!
+        if arch == LinuxSeccompArch::X86_64 {
+            insns.push(jump(BPF_JMP | BPF_JGE | BPF_K, X32_SYSCALL_BIT, 0, 1));
+            insns.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
+        }
+
+        // 3. `clone3` (435 across all Linux architectures) -> `ENOSYS` so libc falls back to `clone`.
+        insns.push(jump(BPF_JMP | BPF_JEQ | BPF_K, 435, 0, 1));
+        insns.push(stmt(BPF_RET | BPF_K, ret_enosys));
+
+        // 4. `clone` (`56` on `x86_64`, `220` on `aarch64`): on both little-endian 64-bit ABIs,
+        //    `args[0]` (`clone_flags`) has its lower 32 bits at byte offset `16` in `seccomp_data`.
+        //    Allow in-process threads (`CLONE_THREAD` set), reject process fork with `EPERM`!
+        insns.push(jump(BPF_JMP | BPF_JEQ | BPF_K, sys_clone, 0, 4));
+        insns.push(stmt(BPF_LD | BPF_W | BPF_ABS, 16));
+        insns.push(jump(BPF_JMP | BPF_JSET | BPF_K, LINUX_CLONE_THREAD, 0, 1));
+        insns.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+        insns.push(stmt(BPF_RET | BPF_K, ret_eperm));
+
+        // 5. Block all socket/network, subprocess fork/vfork, ptrace/vm_readv, and kernel escape syscalls (`EPERM`).
+        for &nr in blocked_syscalls {
+            insns.push(jump(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 1));
+            insns.push(stmt(BPF_RET | BPF_K, ret_eperm));
+        }
+
+        insns.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+        insns
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod linux_sandbox {
+    use super::seccomp_bpf::{build_linux_seccomp_filter, LinuxSeccompArch};
     use super::*;
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::process::CommandExt;
 
+    /// Landlock syscall numbers (`444..=446`) are unified across `x86_64` and `aarch64` Linux UAPI.
     const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
     const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
     const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
@@ -337,6 +528,17 @@ mod linux_sandbox {
         }
     }
 
+    fn current_linux_seccomp_arch() -> LinuxSeccompArch {
+        #[cfg(target_arch = "x86_64")]
+        {
+            LinuxSeccompArch::X86_64
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            LinuxSeccompArch::Aarch64
+        }
+    }
+
     pub(super) fn exec_linux_sandboxed(
         policy: &PluginSandboxPolicy,
         canon_ro: &[PathBuf],
@@ -356,7 +558,16 @@ mod linux_sandbox {
             c_paths.push(cs);
         }
 
-        let bpf_prog = build_x86_64_seccomp_filter();
+        let bpf_prog: Vec<libc::sock_filter> =
+            build_linux_seccomp_filter(current_linux_seccomp_arch())
+                .into_iter()
+                .map(|ins| libc::sock_filter {
+                    code: ins.code,
+                    jt: ins.jt,
+                    jf: ins.jf,
+                    k: ins.k,
+                })
+                .collect();
 
         let mut cmd = Command::new(&policy.program);
         cmd.args(&policy.args)
@@ -492,89 +703,6 @@ mod linux_sandbox {
             return Err(err);
         }
         Ok(())
-    }
-
-    fn build_x86_64_seccomp_filter() -> Vec<libc::sock_filter> {
-        const BPF_LD: u16 = 0x00;
-        const BPF_W: u16 = 0x00;
-        const BPF_ABS: u16 = 0x20;
-        const BPF_JMP: u16 = 0x05;
-        const BPF_JEQ: u16 = 0x10;
-        const BPF_JSET: u16 = 0x40;
-        const BPF_K: u16 = 0x00;
-        const BPF_RET: u16 = 0x06;
-
-        const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
-        const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
-        const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
-        const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
-
-        const CLONE_THREAD: u32 = 0x0001_0000;
-
-        let ret_eperm = SECCOMP_RET_ERRNO | (libc::EPERM as u32);
-        let ret_enosys = SECCOMP_RET_ERRNO | (libc::ENOSYS as u32);
-
-        let stmt = |code: u16, k: u32| libc::sock_filter {
-            code,
-            jt: 0,
-            jf: 0,
-            k,
-        };
-        let jump = |code: u16, k: u32, jt: u8, jf: u8| libc::sock_filter { code, jt, jf, k };
-
-        let mut insns = Vec::with_capacity(64);
-
-        // 1. Validate x86_64 syscall ABI architecture (offset 4 in seccomp_data).
-        insns.push(stmt(BPF_LD | BPF_W | BPF_ABS, 4));
-        insns.push(jump(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0));
-        insns.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
-
-        // 2. Load syscall number `nr` (offset 0 in seccomp_data).
-        insns.push(stmt(BPF_LD | BPF_W | BPF_ABS, 0));
-
-        // 3. `clone3` (435) -> ENOSYS so libc transparently falls back to `clone` (56) where we check CLONE_THREAD.
-        insns.push(jump(BPF_JMP | BPF_JEQ | BPF_K, 435, 0, 1));
-        insns.push(stmt(BPF_RET | BPF_K, ret_enosys));
-
-        // 4. `clone` (56): allow in-process threads (`CLONE_THREAD` set in args[0] at offset 16),
-        //    block child-process creation with `EPERM`!
-        insns.push(jump(BPF_JMP | BPF_JEQ | BPF_K, 56, 0, 4));
-        insns.push(stmt(BPF_LD | BPF_W | BPF_ABS, 16));
-        insns.push(jump(BPF_JMP | BPF_JSET | BPF_K, CLONE_THREAD, 0, 1));
-        insns.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
-        insns.push(stmt(BPF_RET | BPF_K, ret_eperm));
-
-        // 5. Block all socket/network, subprocess fork/vfork, ptrace/vm_readv, and kernel escape syscalls (`EPERM`).
-        let blocked_syscalls: &[u32] = &[
-            41,  // socket
-            42,  // connect
-            43,  // accept
-            44,  // sendto
-            45,  // recvfrom
-            46,  // sendmsg
-            49,  // bind
-            50,  // listen
-            53,  // socketpair
-            288, // accept4
-            57,  // fork
-            58,  // vfork
-            101, // ptrace
-            310, // process_vm_readv
-            311, // process_vm_writev
-            246, // kexec_load
-            298, // perf_event_open
-            321, // bpf
-            323, // userfaultfd
-            425, // io_uring_setup
-        ];
-
-        for &nr in blocked_syscalls {
-            insns.push(jump(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 1));
-            insns.push(stmt(BPF_RET | BPF_K, ret_eperm));
-        }
-
-        insns.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
-        insns
     }
 
     unsafe fn apply_seccomp_in_child(filter: &[libc::sock_filter]) -> Result<(), std::io::Error> {
@@ -1309,12 +1437,158 @@ mod tests {
         ));
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn cbpf_vm_verifies_x86_64_and_aarch64_seccomp_filters() {
+        use crate::seccomp_bpf::*;
+
+        /// Pure-Rust deterministic classic BPF interpreter over the 64-byte `<linux/seccomp.h>`
+        /// `struct seccomp_data` packet layout.
+        fn eval_seccomp_cbpf(
+            prog: &[ClassicBpfInsn],
+            nr: u32,
+            arch: u32,
+            args: [u64; 6],
+        ) -> u32 {
+            assert!(!prog.is_empty() && prog.len() <= 4096);
+            let mut packet = [0u8; 64];
+            packet[0..4].copy_from_slice(&nr.to_le_bytes());
+            packet[4..8].copy_from_slice(&arch.to_le_bytes());
+            // 8..16 is instruction_pointer (0)
+            for (i, &arg) in args.iter().enumerate() {
+                let off = 16 + i * 8;
+                packet[off..off + 8].copy_from_slice(&arg.to_le_bytes());
+            }
+
+            let mut acc = 0u32;
+            let mut pc = 0usize;
+            while pc < prog.len() {
+                let ins = prog[pc];
+                match ins.code {
+                    c if c == (BPF_LD | BPF_W | BPF_ABS) => {
+                        let off = ins.k as usize;
+                        assert!(off + 4 <= packet.len(), "cBPF out-of-bounds packet load");
+                        acc = u32::from_le_bytes(packet[off..off + 4].try_into().unwrap());
+                        pc += 1;
+                    }
+                    c if c == (BPF_JMP | BPF_JEQ | BPF_K) => {
+                        let step = if acc == ins.k { ins.jt } else { ins.jf } as usize;
+                        pc += 1 + step;
+                    }
+                    c if c == (BPF_JMP | BPF_JGE | BPF_K) => {
+                        let step = if acc >= ins.k { ins.jt } else { ins.jf } as usize;
+                        pc += 1 + step;
+                    }
+                    c if c == (BPF_JMP | BPF_JSET | BPF_K) => {
+                        let step = if (acc & ins.k) != 0 { ins.jt } else { ins.jf } as usize;
+                        pc += 1 + step;
+                    }
+                    c if c == (BPF_RET | BPF_K) => {
+                        return ins.k;
+                    }
+                    other => panic!("unsupported cBPF opcode 0x{other:04x} at pc={pc}"),
+                }
+            }
+            panic!("cBPF program fell off end without BPF_RET");
+        }
+
+        let x64_prog = build_linux_seccomp_filter(LinuxSeccompArch::X86_64);
+        let arm64_prog = build_linux_seccomp_filter(LinuxSeccompArch::Aarch64);
+
+        // 1. Architecture mismatch MUST kill process immediately on both filters!
+        assert_eq!(
+            eval_seccomp_cbpf(&x64_prog, 0, AUDIT_ARCH_AARCH64, [0; 6]),
+            SECCOMP_RET_KILL_PROCESS
+        );
+        assert_eq!(
+            eval_seccomp_cbpf(&arm64_prog, 63, AUDIT_ARCH_X86_64, [0; 6]),
+            SECCOMP_RET_KILL_PROCESS
+        );
+
+        // 2. On x86_64, __X32_SYSCALL_BIT (`nr >= 0x4000_0000`) MUST kill process!
+        assert_eq!(
+            eval_seccomp_cbpf(&x64_prog, X32_SYSCALL_BIT | 41, AUDIT_ARCH_X86_64, [0; 6]),
+            SECCOMP_RET_KILL_PROCESS
+        );
+
+        // 3. `clone3` (435) returns `ENOSYS` on both `x86_64` and `aarch64`.
+        assert_eq!(
+            eval_seccomp_cbpf(&x64_prog, 435, AUDIT_ARCH_X86_64, [0; 6]),
+            SECCOMP_RET_ERRNO | LINUX_ENOSYS
+        );
+        assert_eq!(
+            eval_seccomp_cbpf(&arm64_prog, 435, AUDIT_ARCH_AARCH64, [0; 6]),
+            SECCOMP_RET_ERRNO | LINUX_ENOSYS
+        );
+
+        // 4. `clone` (`56` on x86_64, `220` on aarch64): allows `CLONE_THREAD`, blocks process fork (`EPERM`).
+        assert_eq!(
+            eval_seccomp_cbpf(
+                &x64_prog,
+                56,
+                AUDIT_ARCH_X86_64,
+                [LINUX_CLONE_THREAD as u64 | 0x0000_0100, 0, 0, 0, 0, 0]
+            ),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            eval_seccomp_cbpf(&x64_prog, 56, AUDIT_ARCH_X86_64, [17, 0, 0, 0, 0, 0]),
+            SECCOMP_RET_ERRNO | LINUX_EPERM
+        );
+
+        assert_eq!(
+            eval_seccomp_cbpf(
+                &arm64_prog,
+                220,
+                AUDIT_ARCH_AARCH64,
+                [LINUX_CLONE_THREAD as u64 | 0x0000_0100, 0, 0, 0, 0, 0]
+            ),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            eval_seccomp_cbpf(&arm64_prog, 220, AUDIT_ARCH_AARCH64, [17, 0, 0, 0, 0, 0]),
+            SECCOMP_RET_ERRNO | LINUX_EPERM
+        );
+
+        // 5. Every blocked syscall in both architecture tables MUST return `EPERM`!
+        for &nr in BLOCKED_SYSCALLS_X86_64 {
+            assert_eq!(
+                eval_seccomp_cbpf(&x64_prog, nr, AUDIT_ARCH_X86_64, [0; 6]),
+                SECCOMP_RET_ERRNO | LINUX_EPERM,
+                "x86_64 syscall {nr} must be blocked with EPERM"
+            );
+        }
+        for &nr in BLOCKED_SYSCALLS_AARCH64 {
+            assert_eq!(
+                eval_seccomp_cbpf(&arm64_prog, nr, AUDIT_ARCH_AARCH64, [0; 6]),
+                SECCOMP_RET_ERRNO | LINUX_EPERM,
+                "aarch64 syscall {nr} must be blocked with EPERM"
+            );
+        }
+
+        // 6. Standard file I/O & exit syscalls remain allowed (`read`, `write`, `exit_group`).
+        for &safe_x64 in &[0u32, 1, 3, 9, 231] {
+            assert_eq!(
+                eval_seccomp_cbpf(&x64_prog, safe_x64, AUDIT_ARCH_X86_64, [0; 6]),
+                SECCOMP_RET_ALLOW
+            );
+        }
+        for &safe_arm64 in &[63u32, 64, 57, 222, 94] {
+            assert_eq!(
+                eval_seccomp_cbpf(&arm64_prog, safe_arm64, AUDIT_ARCH_AARCH64, [0; 6]),
+                SECCOMP_RET_ALLOW
+            );
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[test]
     fn kernel_sandbox_blocks_file_escape_write_network_fork_and_ptrace() {
         assert!(
             supports_full_gate3_kernel_isolation(),
-            "expected Linux x86_64 kernel with Landlock LSM enabled"
+            "expected Linux x86_64/aarch64 kernel with Landlock LSM enabled"
         );
 
         let allowed_dir = tempfile::TempDir::new().unwrap();
@@ -1325,6 +1599,12 @@ mod tests {
 
         let ssh_secret = secret_dir.path().join("id_rsa");
         std::fs::write(&ssh_secret, b"-----BEGIN PRIVATE KEY-----").unwrap();
+
+        let sys_ptrace_nr: u32 = if cfg!(target_arch = "aarch64") {
+            117
+        } else {
+            101
+        };
 
         let script_path = allowed_dir.path().join("malicious_plugin.py");
         let write_target = allowed_dir.path().join("pwned.txt");
@@ -1376,7 +1656,7 @@ except OSError as e:
 
 # Escape Attempt 5: Direct ptrace() syscall
 libc = ctypes.CDLL(None, use_errno=True)
-rc = libc.syscall(101, 0, 0, 0, 0) # SYS_ptrace = 101 on x86_64
+rc = libc.syscall({sys_ptrace_nr}, 0, 0, 0, 0)
 ptrace_blocked = (rc == -1 and ctypes.get_errno() == errno.EPERM)
 
 print(f"stdin={{stdin_msg}}|ro={{allowed_data}}|fs_read={{fs_read_blocked}}|fs_write={{fs_write_blocked}}|net={{net_blocked}}|fork={{fork_blocked}}|ptrace={{ptrace_blocked}}")

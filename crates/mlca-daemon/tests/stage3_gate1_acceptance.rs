@@ -11,17 +11,21 @@
 //!    proving zero leakage of workspace paths, terminal stdout/prompts, host FQDNs, or private IPs.
 
 use futures_util::{SinkExt, StreamExt};
+use mlca_adapter_readonly_transcript::{
+    spawn_and_collect_bounded, WslReadonlyOutput, WslReadonlyRunner,
+};
 use mlca_authn_web::{
     MockTailscaleClient, SoftwareAuthenticator, SoftwareKeyAlgorithm, WhoIsIdentity,
 };
 use mlca_authz::{PairingRequest, UnifiedAuthRegistry};
+use mlca_daemon::doctor::{run_doctor, CheckStatus};
 use mlca_daemon::load_embedded_assets;
 use mlca_daemon::server::{serve_tls_listener, DaemonRuntime, StatusNotifierRuntime};
 use mlca_protocol::rpc::error_codes;
 use mlca_protocol::{
-    ConfigError, InputAckStatus, InputMode, JsonRpcRequest, JsonRpcResponse, MlcaConfig,
-    PluginReadonlyFlags, WireFrame, WorkspacePerm, CSRF_HEADER_NAME, CSRF_HEADER_VALUE,
-    WS_CLOSE_PROTOCOL_VIOLATION, WS_SUBPROTOCOL,
+    decompress_zstd_bounded, ConfigError, InputAckStatus, InputMode, JsonRpcRequest,
+    JsonRpcResponse, MlcaConfig, PluginReadonlyFlags, WireFrame, WorkspacePerm, CSRF_HEADER_NAME,
+    CSRF_HEADER_VALUE, MAX_DISPLAY_PAYLOAD_BYTES, WS_CLOSE_PROTOCOL_VIOLATION, WS_SUBPROTOCOL,
 };
 use mlca_pty::{default_platform_driver, SessionManager, SystemWslProbeRunner};
 use rcgen::{
@@ -150,6 +154,15 @@ async fn start_stage3_harness(
     pki: &TestPki,
     config_toml: &str,
 ) -> Stage3Harness {
+    start_stage3_harness_with_wsl_runner(tmp, pki, config_toml, None).await
+}
+
+async fn start_stage3_harness_with_wsl_runner(
+    tmp: TempDir,
+    pki: &TestPki,
+    config_toml: &str,
+    wsl_runner: Option<Arc<dyn WslReadonlyRunner>>,
+) -> Stage3Harness {
     let data_dir = tmp.path().join("state");
     std::fs::create_dir_all(&data_dir).unwrap();
     let config = MlcaConfig::parse_and_validate(config_toml).unwrap();
@@ -161,7 +174,7 @@ async fn start_stage3_harness(
         login_name: "dev@example.com".into(),
     });
 
-    let runtime = DaemonRuntime::build_with_root_store(
+    let runtime = DaemonRuntime::build_with_root_store_and_overrides(
         config,
         data_dir,
         default_platform_driver(),
@@ -169,6 +182,8 @@ async fn start_stage3_harness(
         mock_ts,
         load_embedded_assets(),
         build_root_store(&pki.ca_cert_der),
+        None,
+        wsl_runner,
     )
     .unwrap();
 
@@ -931,4 +946,562 @@ webhook_url = "https://localhost:{hook_port}/ntfy/mlca-alerts"
     }
 
     hook_server.abort();
+}
+
+// ============================================================================
+// STAGE 3 TEST 4: Gate-1 `kind = "wsl2"` Non-Root Read-Only Transcript Adapter E2E
+//                 & `mlca doctor` Audit (`docs/05 §3.2`, `docs/02 §1.1`)
+// ============================================================================
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stage3_gate1_wsl2_workspace_readonly_transcript_e2e_and_doctor() {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::os::unix::fs::symlink;
+    use std::process::{Command, Stdio};
+
+    struct MultiDistroPosixWslRunner;
+
+    impl WslReadonlyRunner for MultiDistroPosixWslRunner {
+        fn run_wsl_readonly(
+            &self,
+            distro: &str,
+            wsl_user: &str,
+            exec_args: &[&str],
+            max_stdout_bytes: usize,
+        ) -> Result<WslReadonlyOutput, String> {
+            match exec_args {
+                ["/usr/bin/id", "-u"] => {
+                    let uid = if distro == "TamperedRootDistro" {
+                        0
+                    } else {
+                        1000
+                    };
+                    Ok(WslReadonlyOutput {
+                        exit_code: 0,
+                        stdout: format!("{uid}\n").into_bytes(),
+                        stderr: String::new(),
+                        stdout_truncated: false,
+                    })
+                }
+                ["/usr/bin/id", "-un"] => Ok(WslReadonlyOutput {
+                    exit_code: 0,
+                    stdout: format!("{wsl_user}\n").into_bytes(),
+                    stderr: String::new(),
+                    stdout_truncated: false,
+                }),
+                _ => {
+                    let mut cmd = Command::new(exec_args[0]);
+                    cmd.args(&exec_args[1..])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
+                    spawn_and_collect_bounded(cmd, max_stdout_bytes, Duration::from_secs(5))
+                }
+            }
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let pki = generate_stage3_pki(tmp.path());
+
+    let wsl_ws_dir = tmp.path().join("wsl_repo");
+    let outside_dir = tmp.path().join("outside_host");
+    std::fs::create_dir_all(wsl_ws_dir.join("traces")).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let transcript_payload =
+        b"{\"step\":1,\"tool\":\"codex\"}\n{\"step\":2,\"result\":\"verified\"}\n";
+    std::fs::write(wsl_ws_dir.join("traces/session.jsonl"), transcript_payload).unwrap();
+    std::fs::write(wsl_ws_dir.join(".env.local"), b"OPENAI_API_KEY=secret").unwrap();
+    std::fs::write(wsl_ws_dir.join("oauth_token.json"), b"{\"access\":\"sec\"}").unwrap();
+    std::fs::write(outside_dir.join("leak.log"), b"OUTSIDE_WSL_SECRET").unwrap();
+
+    symlink(
+        outside_dir.join("leak.log"),
+        wsl_ws_dir.join("traces/escape.log"),
+    )
+    .unwrap();
+    symlink(
+        wsl_ws_dir.join("oauth_token.json"),
+        wsl_ws_dir.join("traces/sneaky_auth.log"),
+    )
+    .unwrap();
+
+    let cfg_toml = format!(
+        r#"
+[network]
+listen_port = {TEST_PORT}
+tailnet_fqdn = "{TEST_FQDN}"
+tls_cert_path = "{}"
+tls_key_path = "{}"
+
+[[workspaces]]
+id = "wsl-ubuntu"
+display_name = "WSL2 Ubuntu Non-Root"
+kind = "wsl2"
+distro = "Ubuntu-24.04"
+wsl_user = "dev"
+cwd = "{}"
+
+[[workspaces]]
+id = "wsl-tampered-root"
+display_name = "WSL2 Tampered UID 0"
+kind = "wsl2"
+distro = "TamperedRootDistro"
+wsl_user = "dev"
+cwd = "{}"
+
+[[tools]]
+id = "codex-wsl"
+display_name = "Codex WSL"
+family = "codex"
+program = "/usr/bin/python3"
+allowed_workspaces = ["wsl-ubuntu"]
+
+[extensions]
+readonly_transcript_adapter = true
+"#,
+        pki.server_cert_path.display(),
+        pki.server_key_path.display(),
+        wsl_ws_dir.display(),
+        wsl_ws_dir.display(),
+    );
+
+    // 1. Verify `mlca doctor` reports `extension.readonly_transcript` as PASS when enabled.
+    let parsed_cfg = MlcaConfig::parse_and_validate(&cfg_toml).unwrap();
+    let doc_report = run_doctor(
+        &parsed_cfg,
+        Some(build_root_store(&pki.ca_cert_der)),
+        &SystemWslProbeRunner,
+        &MockTailscaleClient::new("user-1", "dev@example.com"),
+        Some(Ok(vec![SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(100, 100, 1, 1)),
+            TEST_PORT,
+        )])),
+    )
+    .await;
+    assert!(doc_report
+        .checks
+        .iter()
+        .any(|c| c.name == "extension.readonly_transcript" && c.status == CheckStatus::Pass));
+
+    let harness = start_stage3_harness_with_wsl_runner(
+        tmp,
+        &pki,
+        &cfg_toml,
+        Some(Arc::new(MultiDistroPosixWslRunner)),
+    )
+    .await;
+
+    let mut ws = pair_and_open_ws(
+        &harness,
+        "Viewer-Tablet",
+        vec!["wsl-ubuntu".into(), "wsl-tampered-root".into()],
+        vec![WorkspacePerm::View],
+    )
+    .await;
+
+    let mut frames = Vec::new();
+
+    // 2. Tampered WSL user resolving to UID 0 MUST fail closed with `E_WSL_USER_INVALID_OR_ROOT`!
+    let bad_list = rpc_call(
+        &mut ws,
+        1,
+        "transcript.list",
+        serde_json::json!({ "workspaceId": "wsl-tampered-root" }),
+        &mut frames,
+    )
+    .await;
+    let bad_err = bad_list.error.expect("UID 0 WSL workspace must fail");
+    assert_eq!(bad_err.code, error_codes::WSL_USER_INVALID_OR_ROOT);
+    assert_eq!(
+        bad_err.data.unwrap()["errorCode"],
+        "E_WSL_USER_INVALID_OR_ROOT"
+    );
+
+    // 3. Valid non-root WSL2 workspace lists ONLY safe transcripts.
+    let ok_list = rpc_call(
+        &mut ws,
+        2,
+        "transcript.list",
+        serde_json::json!({ "workspaceId": "wsl-ubuntu" }),
+        &mut frames,
+    )
+    .await;
+    let entries = ok_list.result.unwrap()["entries"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["relativePath"], "traces/session.jsonl");
+
+    // 4. Symlink escape & credential alias inside WSL2 are rejected over RPC.
+    for (idx, bad_rel) in ["traces/escape.log", "traces/sneaky_auth.log", ".env.local"]
+        .iter()
+        .enumerate()
+    {
+        let denied = rpc_call(
+            &mut ws,
+            10 + idx as u64,
+            "transcript.read",
+            serde_json::json!({
+                "workspaceId": "wsl-ubuntu",
+                "relativePath": bad_rel,
+            }),
+            &mut frames,
+        )
+        .await;
+        assert_eq!(
+            denied.error.unwrap().code,
+            error_codes::TRANSCRIPT_ACCESS_DENIED
+        );
+    }
+
+    // 5. Multi-slice `transcript.read` delivers unidirectional `0x20 PLUGIN_READONLY` chunks cleanly.
+    frames.clear();
+    let r1 = rpc_call(
+        &mut ws,
+        20,
+        "transcript.read",
+        serde_json::json!({
+            "workspaceId": "wsl-ubuntu",
+            "relativePath": "traces/session.jsonl",
+            "byteOffset": 0,
+            "maxBytes": 26
+        }),
+        &mut frames,
+    )
+    .await
+    .result
+    .unwrap();
+    let sid1 = r1["streamId"].as_u64().unwrap() as u32;
+    assert_eq!(r1["byteLen"], 26);
+    assert_eq!(r1["eof"], false);
+
+    let mut chunk1 = None;
+    for f in frames.drain(..) {
+        if let WireFrame::PluginReadonly {
+            stream_id,
+            payload,
+            flags,
+            ..
+        } = f
+        {
+            if stream_id == sid1 {
+                assert!(!flags.is_eof());
+                chunk1 = Some(payload);
+            }
+        }
+    }
+    if chunk1.is_none() {
+        while let Some(Ok(TungMessage::Binary(b))) = ws.next().await {
+            if let WireFrame::PluginReadonly {
+                stream_id,
+                payload,
+                flags,
+                ..
+            } = WireFrame::decode(&b).unwrap()
+            {
+                if stream_id == sid1 {
+                    assert!(!flags.is_eof());
+                    chunk1 = Some(payload);
+                    break;
+                }
+            }
+        }
+    }
+    assert_eq!(chunk1.unwrap(), &transcript_payload[..26]);
+}
+
+// ============================================================================
+// STAGE 3 TEST 5: `0x03 SCREEN_SNAPSHOT` RFC 8878 Zstd Negotiation, Wire-Size
+//                 Compression, Legacy Fallback, and `SyncPending` Barrier E2E
+// ============================================================================
+
+#[tokio::test]
+async fn wire_protocol_zstd_snapshot_negotiation_compression_and_render_barrier_e2e() {
+    let tmp = TempDir::new().unwrap();
+    let pki = generate_stage3_pki(tmp.path());
+
+    let ws_dir = tmp.path().join("zstd_ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let emitter_py = ws_dir.join("rich_tui.py");
+    std::fs::write(
+        &emitter_py,
+        concat!(
+            "import sys\n",
+            "for i in range(28):\n",
+            "    sys.stdout.write(f'\\x1b[36m[MLCA-ZSTD-ROW-{i:02d}]\\x1b[0m ' + ('=' * 48) + '\\r\\n')\n",
+            "sys.stdout.write('ZSTD_BARRIER_PROMPT_READY> ')\n",
+            "sys.stdout.flush()\n",
+            "line = sys.stdin.readline().strip()\n",
+            "sys.stdout.write(f'ECHO_AFTER_ZSTD:{line}\\r\\n')\n",
+            "sys.stdout.flush()\n",
+        ),
+    )
+    .unwrap();
+
+    let cfg_toml = format!(
+        r#"
+[network]
+listen_port = {TEST_PORT}
+tailnet_fqdn = "{TEST_FQDN}"
+tls_cert_path = "{}"
+tls_key_path = "{}"
+
+[[workspaces]]
+id = "ws-zstd"
+display_name = "Zstd Snapshot Workspace"
+kind = "local"
+cwd = "{}"
+
+[[tools]]
+id = "tui-tool"
+display_name = "Rich TUI"
+family = "custom"
+program = "/usr/bin/python3"
+args = ["-u", "{}"]
+allowed_workspaces = ["ws-zstd"]
+"#,
+        pki.server_cert_path.display(),
+        pki.server_key_path.display(),
+        ws_dir.display(),
+        emitter_py.display(),
+    );
+
+    let harness = start_stage3_harness(tmp, &pki, &cfg_toml).await;
+
+    let mut ws_legacy = pair_and_open_ws(
+        &harness,
+        "Legacy-Viewer",
+        vec!["ws-zstd".into()],
+        vec![WorkspacePerm::View],
+    )
+    .await;
+    let mut ws_modern = pair_and_open_ws(
+        &harness,
+        "Modern-PWA",
+        vec!["ws-zstd".into()],
+        vec![
+            WorkspacePerm::View,
+            WorkspacePerm::Write,
+            WorkspacePerm::Manage,
+        ],
+    )
+    .await;
+
+    let mut frames_mod = Vec::new();
+    let created = rpc_call(
+        &mut ws_modern,
+        1,
+        "session.create",
+        serde_json::json!({
+            "workspaceId": "ws-zstd",
+            "toolId": "tui-tool",
+            "cols": 100,
+            "rows": 32
+        }),
+        &mut frames_mod,
+    )
+    .await;
+    let sid = created.result.unwrap()["session"]["sessionId"]
+        .as_u64()
+        .unwrap() as u32;
+
+    // Wait briefly so the Python child populates all 28 rows + prompt into vt100.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    // 1. Legacy client calls `session.attach` WITHOUT `acceptZstd` -> MUST receive uncompressed 0x03!
+    let mut frames_leg = Vec::new();
+    let _ = rpc_call(
+        &mut ws_legacy,
+        1,
+        "session.attach",
+        serde_json::json!({ "sessionId": sid }),
+        &mut frames_leg,
+    )
+    .await;
+
+    let mut raw_uncompressed_len = 0usize;
+    let mut found_legacy_snap = false;
+    for f in frames_leg.drain(..) {
+        if let WireFrame::ScreenSnapshot { flags, payload, .. } = f {
+            assert!(
+                !flags.is_zstd_compressed(),
+                "legacy client omitting acceptZstd must receive uncompressed snapshot"
+            );
+            let txt = String::from_utf8_lossy(&payload);
+            assert!(txt.contains("ZSTD_BARRIER_PROMPT_READY>"));
+            raw_uncompressed_len = payload.len();
+            found_legacy_snap = true;
+        }
+    }
+    while !found_legacy_snap {
+        if let Some(Ok(TungMessage::Binary(b))) = ws_legacy.next().await {
+            if let WireFrame::ScreenSnapshot { flags, payload, .. } = WireFrame::decode(&b).unwrap()
+            {
+                assert!(!flags.is_zstd_compressed());
+                let txt = String::from_utf8_lossy(&payload);
+                assert!(txt.contains("ZSTD_BARRIER_PROMPT_READY>"));
+                raw_uncompressed_len = payload.len();
+                found_legacy_snap = true;
+            }
+        }
+    }
+    assert!(raw_uncompressed_len >= 512);
+
+    // 2. Modern client calls `session.acquire_write` WITH `acceptZstd: true` ->
+    //    MUST receive `SnapshotFlags::ZSTD_COMPRESSED`, wire size strictly smaller,
+    //    and `syncWireSeq` aligned to the compressed wire byte length!
+    frames_mod.clear();
+    let acq = rpc_call(
+        &mut ws_modern,
+        2,
+        "session.acquire_write",
+        serde_json::json!({
+            "sessionId": sid,
+            "cols": 100,
+            "rows": 32,
+            "acceptZstd": true
+        }),
+        &mut frames_mod,
+    )
+    .await
+    .result
+    .unwrap();
+    let epoch = acq["leaseEpoch"].as_u64().unwrap();
+    let sync_wire_seq = acq["syncWireSeq"].as_u64().unwrap();
+    assert_eq!(acq["writerState"], "sync_pending");
+
+    let mut zstd_snap = None;
+    for f in frames_mod.drain(..) {
+        if let WireFrame::ScreenSnapshot {
+            wire_seq,
+            flags,
+            payload,
+            ..
+        } = f
+        {
+            if wire_seq == sync_wire_seq {
+                zstd_snap = Some((wire_seq, flags, payload));
+            }
+        }
+    }
+    while zstd_snap.is_none() {
+        if let Some(Ok(TungMessage::Binary(b))) = ws_modern.next().await {
+            if let WireFrame::ScreenSnapshot {
+                wire_seq,
+                flags,
+                payload,
+                ..
+            } = WireFrame::decode(&b).unwrap()
+            {
+                if wire_seq == sync_wire_seq {
+                    zstd_snap = Some((wire_seq, flags, payload));
+                }
+            }
+        }
+    }
+    let (wire_seq, flags, zstd_payload) = zstd_snap.unwrap();
+    assert!(
+        flags.is_zstd_compressed(),
+        "expected ZSTD_COMPRESSED flag set on large terminal snapshot"
+    );
+    assert!(
+        zstd_payload.len() * 2 < raw_uncompressed_len,
+        "expected >2x wire compression: raw={} vs zstd={}",
+        raw_uncompressed_len,
+        zstd_payload.len()
+    );
+    assert_eq!(wire_seq, zstd_payload.len() as u64);
+
+    let decompressed =
+        decompress_zstd_bounded(&zstd_payload, MAX_DISPLAY_PAYLOAD_BYTES).expect("valid RFC 8878");
+    let screen_str = String::from_utf8_lossy(&decompressed);
+    assert!(screen_str.contains("ZSTD_BARRIER_PROMPT_READY>"));
+    assert!(screen_str.contains("[MLCA-ZSTD-ROW-00]"));
+
+    // 3. Racing `0x02 PTY_STDIN` BEFORE `FLOW_ACK(sync_wire_seq)` is still rejected with `RejectedSyncPending`!
+    ws_modern
+        .send(TungMessage::Binary(
+            WireFrame::PtyStdin {
+                session_id: sid,
+                lease_epoch: epoch,
+                client_input_id: 1,
+                input_mode: InputMode::RawBytes,
+                payload: b"EARLY\n".to_vec(),
+            }
+            .encode(),
+        ))
+        .await
+        .unwrap();
+    let mut saw_sync_reject = false;
+    while !saw_sync_reject {
+        if let Some(Ok(TungMessage::Binary(b))) = ws_modern.next().await {
+            if let WireFrame::InputAck {
+                client_input_id: 1,
+                status,
+                ..
+            } = WireFrame::decode(&b).unwrap()
+            {
+                assert_eq!(status, InputAckStatus::RejectedSyncPending);
+                saw_sync_reject = true;
+            }
+        }
+    }
+
+    // 4. Sending `0x04 FLOW_ACK(sync_wire_seq)` unlocks `Ready` and delivers input cleanly!
+    ws_modern
+        .send(TungMessage::Binary(
+            WireFrame::FlowAck {
+                session_id: sid,
+                acked_wire_bytes: sync_wire_seq,
+            }
+            .encode(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    ws_modern
+        .send(TungMessage::Binary(
+            WireFrame::PtyStdin {
+                session_id: sid,
+                lease_epoch: epoch,
+                client_input_id: 2,
+                input_mode: InputMode::RawBytes,
+                payload: b"ZSTD_OK\n".to_vec(),
+            }
+            .encode(),
+        ))
+        .await
+        .unwrap();
+
+    let mut saw_delivered = false;
+    let mut saw_echo = false;
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        while !(saw_delivered && saw_echo) {
+            let Some(Ok(TungMessage::Binary(b))) = ws_modern.next().await else {
+                break;
+            };
+            match WireFrame::decode(&b).unwrap() {
+                WireFrame::InputAck {
+                    client_input_id: 2,
+                    status: InputAckStatus::Delivered,
+                    ..
+                } => {
+                    saw_delivered = true;
+                }
+                WireFrame::PtyStdout { payload, .. } => {
+                    if String::from_utf8_lossy(&payload).contains("ECHO_AFTER_ZSTD:ZSTD_OK") {
+                        saw_echo = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(saw_delivered && saw_echo);
 }

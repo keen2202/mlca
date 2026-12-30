@@ -7,6 +7,7 @@ pub mod config;
 pub mod frame;
 pub mod native_auth;
 pub mod rpc;
+pub mod zstd_codec;
 
 pub use config::{
     ConfigError, DshWebBridgeConfig, ExtensionsConfig, ExternalPluginConfig, HygieneConfig,
@@ -45,6 +46,10 @@ pub use rpc::{
     WindowCaptureResult, WindowClickButton, WindowClickParams, WindowClipboardParams,
     WindowGrantSummary, WindowStatusParams, WindowStatusResult, WriteLeaseChangedParams,
     WriteLeaseInfo, WriterStateWire,
+};
+pub use zstd_codec::{
+    compress_zstd, decompress_zstd_bounded, try_compress_snapshot_beneficial, xxh64_checksum32,
+    ZstdError, MIN_ZSTD_SNAPSHOT_BYTES, ZSTD_MAGIC_NUMBER,
 };
 
 /// WebSocket subprotocol identifier negotiated via `Sec-WebSocket-Protocol`.

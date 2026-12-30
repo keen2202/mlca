@@ -391,7 +391,7 @@ async fn run_ws_connection(
                                     &auth_registry,
                                     &tailscale,
                                     &session_manager,
-                                    transcript_adapter.as_deref(),
+                                    transcript_adapter.as_ref(),
                                     window_controller.as_ref(),
                                     plugin_host.as_ref(),
                                     conn_id,
@@ -458,7 +458,7 @@ async fn handle_rpc_json(
     auth_registry: &Arc<UnifiedAuthRegistry>,
     tailscale: &Arc<dyn TailscaleClient>,
     session_manager: &Arc<SessionManager>,
-    transcript_adapter: Option<&ReadonlyTranscriptAdapter>,
+    transcript_adapter: Option<&Arc<ReadonlyTranscriptAdapter>>,
     window_controller: Option<&Arc<SingleWindowController>>,
     plugin_host: Option<&Arc<ExternalPluginHost>>,
     conn_id: u64,
@@ -593,13 +593,14 @@ async fn handle_rpc_json(
                 ) {
                     Ok(authz) => {
                         let can_write = authz.perms.contains(&WorkspacePerm::Write);
-                        let attached = sess.attach(
+                        let attached = sess.attach_with_zstd(
                             conn_id,
                             can_write,
                             params.last_seen_pty_offset,
                             params.last_seen_screen_gen,
                             params.view_cols,
                             params.view_rows,
+                            params.accept_zstd,
                             out_tx.clone(),
                         );
                         Ok(serde_json::to_value(SessionAttachResult {
@@ -658,11 +659,12 @@ async fn handle_rpc_json(
                         WorkspacePerm::Write,
                     ) {
                         Ok(_) => match sess
-                            .acquire_write(
+                            .acquire_write_with_zstd(
                                 conn_id,
                                 device_id.to_owned(),
                                 params.cols,
                                 params.rows,
+                                params.accept_zstd,
                                 out_tx.clone(),
                             )
                             .await
@@ -808,14 +810,27 @@ async fn handle_rpc_json(
                     WorkspacePerm::View,
                 ) {
                     Ok(_) => match config.workspace(&params.workspace_id) {
-                        Some(ws) => match adapter.list_workspace_transcripts(ws) {
-                            Ok(entries) => Ok(serde_json::to_value(TranscriptListResult {
-                                workspace_id: params.workspace_id,
-                                entries,
+                        Some(ws) => {
+                            let adapter = Arc::clone(adapter);
+                            let ws_owned = ws.clone();
+                            let ws_id = params.workspace_id;
+                            match tokio::task::spawn_blocking(move || {
+                                adapter.list_workspace_transcripts(&ws_owned)
                             })
-                            .unwrap_or_default()),
-                            Err(e) => Err(map_transcript_error(e)),
-                        },
+                            .await
+                            {
+                                Ok(Ok(entries)) => Ok(serde_json::to_value(TranscriptListResult {
+                                    workspace_id: ws_id,
+                                    entries,
+                                })
+                                .unwrap_or_default()),
+                                Ok(Err(e)) => Err(map_transcript_error(e)),
+                                Err(e) => Err(JsonRpcError::new(
+                                    error_codes::INTERNAL_ERROR,
+                                    format!("transcript list worker failed: {e}"),
+                                )),
+                            }
+                        }
                         None => Err(JsonRpcError::new(
                             error_codes::CATALOG_NOT_FOUND,
                             "workspace not found",
@@ -851,19 +866,34 @@ async fn handle_rpc_json(
                     WorkspacePerm::View,
                 ) {
                     Ok(_) => match config.workspace(&params.workspace_id) {
-                        Some(ws) => match adapter.read_transcript_slice(
-                            ws,
-                            &params.relative_path,
-                            params.byte_offset,
-                            params.max_bytes,
-                        ) {
-                            Ok(chunk) => {
-                                // Emit unidirectional downstream `0x20 PLUGIN_READONLY` frame + RPC result.
-                                let _ = out_tx.send(chunk.binary_frame);
-                                Ok(serde_json::to_value(chunk.rpc_result).unwrap_or_default())
+                        Some(ws) => {
+                            let adapter = Arc::clone(adapter);
+                            let ws_owned = ws.clone();
+                            let rel_path = params.relative_path;
+                            let byte_offset = params.byte_offset;
+                            let max_bytes = params.max_bytes;
+                            match tokio::task::spawn_blocking(move || {
+                                adapter.read_transcript_slice(
+                                    &ws_owned,
+                                    &rel_path,
+                                    byte_offset,
+                                    max_bytes,
+                                )
+                            })
+                            .await
+                            {
+                                Ok(Ok(chunk)) => {
+                                    // Emit unidirectional downstream `0x20 PLUGIN_READONLY` frame + RPC result.
+                                    let _ = out_tx.send(chunk.binary_frame);
+                                    Ok(serde_json::to_value(chunk.rpc_result).unwrap_or_default())
+                                }
+                                Ok(Err(e)) => Err(map_transcript_error(e)),
+                                Err(e) => Err(JsonRpcError::new(
+                                    error_codes::INTERNAL_ERROR,
+                                    format!("transcript read worker failed: {e}"),
+                                )),
                             }
-                            Err(e) => Err(map_transcript_error(e)),
-                        },
+                        }
                         None => Err(JsonRpcError::new(
                             error_codes::CATALOG_NOT_FOUND,
                             "workspace not found",
@@ -1247,6 +1277,11 @@ fn map_transcript_error(err: TranscriptError) -> JsonRpcError {
         TranscriptError::NotFound(_) => {
             JsonRpcError::new(error_codes::TRANSCRIPT_NOT_FOUND, err.to_string())
         }
+        TranscriptError::WslUserInvalidOrRoot(_) => JsonRpcError::with_code_tag(
+            error_codes::WSL_USER_INVALID_OR_ROOT,
+            "E_WSL_USER_INVALID_OR_ROOT",
+            err.to_string(),
+        ),
         TranscriptError::InvalidRelativePath(_) => JsonRpcError::with_code_tag(
             error_codes::TRANSCRIPT_ACCESS_DENIED,
             "E_TRANSCRIPT_ACCESS_DENIED",

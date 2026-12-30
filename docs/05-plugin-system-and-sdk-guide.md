@@ -54,9 +54,9 @@ flowchart TB
 1. **彻底去掉回写 PTY 权限**：
    - 该适配器作为独立 Crate（`modules-staged/adapter-readonly-transcript`，`#![forbid(unsafe_code)]`）在编译期与 `mlca-pty` 及网络库彻底解耦，代码结构上**不持有任何会话输入写入句柄**，不能代用户向 PTY 提交文本或确认动作。
    - 仅允许通过 `transcript.list` / `transcript.read` 及单向下行帧（`0x20 PLUGIN_READONLY`）向拥有对应工作区 `view` 权限的已认证连接推送只读切片；客户端若反向发送 `0x20` 帧将被服务端以 `Close(4408)` 断开；用户如需输入任何指令，必须切回核心单写者终端视图手动输入。
-2. **严格受限的只读文件范围与零出站网络**：
-   - 仅在目标工具具体版本的本地日志格式经实测核实后，只读读取已预登记工作区关联的会话记录；
-   - 硬编码拒绝打开任何疑似凭证路径（`*credential*`、`*auth*.json`、`.env*`、`~/.ssh/*`），打开前调用 `canonicalize()` 防止符号链接越界；模块内不包含任何网络客户端代码。
+2. **严格受限的只读文件范围与零出站网络（覆盖 `local` 与非 `root` `wsl2` 工作区）**：
+   - 仅在目标工具具体版本的本地日志格式经实测核实后，只读读取已预登记工作区 `cwd` 关联的会话记录（对于 Windows 宿主机上的 `kind = "wsl2"` 工作区，通过无 Shell 插值的 `wsl.exe --distribution <distro> --user <wsl_user> --exec ...` 动态核验 `id -u != 0` 与 `id -un` 匹配，并在 WSL 内通过 `/usr/bin/realpath -e` 执行内核级符号链接边界核验，保持零 `mlca-pty` 依赖）；
+   - 硬编码拒绝打开任何疑似凭证路径（`*credential*`、`*auth*.json`、`.env*`、`~/.ssh/*`），打开前在请求路径与 `canonicalize()` / `realpath` 解析后真实路径上执行双重黑名单过滤；模块内不包含任何网络客户端代码。
 
 ---
 
@@ -83,7 +83,7 @@ flowchart TB
 
 ## 5. 准入门槛三详设：第三方外部插件的 OS 沙箱执行宿主与双检规范
 
-在 `modules-staged/plugin-sandbox` 已落地跨平台内核级强制访问控制、外部插件清单（`plugin.toml`）、SHA-256 双检防 TOCTOU 与无状态单次执行宿主（出厂默认 `extensions.external_third_party_plugins = false`，冷态零开销；开启时 `mlca start` 强制调用平台内核沙箱探针，Linux `x86_64` 验证 Landlock+Seccomp、Windows 验证 0 能力 `AppContainer`+`JobObject`、macOS 预留 Seatbelt 接口保持 fail-closed 拒启）：
+在 `modules-staged/plugin-sandbox` 已落地跨平台内核级强制访问控制、外部插件清单（`plugin.toml`）、SHA-256 双检防 TOCTOU 与无状态单次执行宿主（出厂默认 `extensions.external_third_party_plugins = false`，冷态零开销；开启时 `mlca start` 强制调用平台内核沙箱探针，Linux `x86_64` 与 `aarch64` 双架构验证 Landlock+Seccomp、Windows 验证 0 能力 `AppContainer`+`JobObject`、macOS 预留 Seatbelt 接口保持 fail-closed 拒启）：
 
 | 隔离维度 | 各平台内核级强制机制要求 | 必须通过的恶意插件模拟实测判据 |
 | :--- | :--- | :--- |

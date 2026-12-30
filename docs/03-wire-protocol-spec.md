@@ -118,8 +118,8 @@ Byte 13..20  : pty_offset (u64 BE)    -- 生成本快照瞬间的会话全局逻
 Byte 21..28  : screen_gen (u64 BE)    -- 生成本快照瞬间的屏幕结构纪元号
 Byte 29..30  : cols (u16 BE)          -- 快照对应的终端列宽
 Byte 31..32  : rows (u16 BE)          -- 快照对应的终端行高
-Byte 33      : flags (u8)             -- Bit 0: 1=Zstd 压缩 / 0=未压缩; Bit 1: 1=处于 Alternate Screen
-Byte 34..N   : snapshot_payload       -- vt100 导出的完整屏幕重置与重绘 ANSI 序列 + 可见回滚尾部
+Byte 33      : flags (u8)             -- Bit 0: 1=Zstd 压缩 (RFC 8878) / 0=未压缩; Bit 1: 1=处于 Alternate Screen
+Byte 34..N   : snapshot_payload       -- vt100 导出的完整屏幕重置与重绘 ANSI 序列 + 可见回滚尾部 (当 Bit 0=1 时为标准 RFC 8878 Zstd 帧，客户端强制执行 <= 8 MiB 有界解压校验；wire_seq 严格按本帧线缆实际发送负载长度计量)
 ```
 
 #### (4) `0x04 FLOW_ACK`（13 字节定长流控与快照渲染确认帧）
@@ -242,14 +242,14 @@ export interface SessionSummary {
 | `catalog.list` | Client -> Server | 任意已认证设备 | `{}` | 返回该设备获权可见的 `workspaces`、`tools`、当前设备角色映射、会话票据到期时间戳 `sessionExpiresAtMs` 及可选的 `exitNodeWarning` |
 | `session.list` | Client -> Server | 目标工作区 `view` | `{}` | 仅返回该设备拥有 `view` 权限的工作区下的托管会话列表 |
 | `session.create` | Client -> Server | 目标工作区 **`manage`** | `{ workspaceId, toolId, cols, rows }` | 查预登记表、动态复检 Tailscale Exit Node 状态并完成非特权（含 WSL `UID != 0`）预检后拉起托管会话，返回 `{ session, exitNodeWarning? }` |
-| `session.attach` | Client -> Server | 目标工作区 `view` | `{ sessionId, lastSeenPtyOffset?, lastSeenScreenGen?, viewCols?, viewRows? }` | 默认以只读观察态订阅；若 `screenGen` 或尺寸有变则强制立即下发完整 `0x03 SCREEN_SNAPSHOT` |
+| `session.attach` | Client -> Server | 目标工作区 `view` | `{ sessionId, lastSeenPtyOffset?, lastSeenScreenGen?, viewCols?, viewRows?, acceptZstd? }` | 默认以只读观察态订阅；若 `screenGen` 或尺寸有变则强制立即下发完整 `0x03 SCREEN_SNAPSHOT`（当 `acceptZstd: true` 且快照 `>= 512B` 具正压缩收益时下发 RFC 8878 Zstd 压缩帧） |
 | `session.detach` | Client -> Server | 目标工作区 `view` | `{ sessionId }` | 退订输出流；若持有写锁则清空待写队列并释放写锁 |
-| `session.acquire_write` | Client -> Server | 目标工作区 **`write`** | `{ sessionId, cols, rows }` | 原子夺锁、清空原写者未落盘队列、同步尺寸并强制下发最新 `0x03` 快照，返回 `{ leaseEpoch, writerState, syncWireSeq }`（进入 `SyncPending` 栅栏） |
+| `session.acquire_write` | Client -> Server | 目标工作区 **`write`** | `{ sessionId, cols, rows, acceptZstd? }` | 原子夺锁、清空原写者未落盘队列、同步尺寸并强制下发最新 `0x03` 快照（支持 `acceptZstd` 自适应压缩），返回 `{ leaseEpoch, writerState, syncWireSeq }`（进入 `SyncPending` 栅栏） |
 | `session.release_write` | Client -> Server | 目标工作区 `write` | `{ sessionId }` | 清空自身待写队列并退回只读观察模式 |
 | `session.resize` | Client -> Server | **`write` + 当前写者** | `{ sessionId, leaseEpoch, cols, rows, pixelW?, pixelH? }` | 仅当 `leaseEpoch` 匹配时更新尺寸、推进 `screen_gen`、重新进入 `SyncPending` 下发最新快照并同步观察者，返回 `{ cols, rows, screenGen, writerState, syncWireSeq? }` |
 | `session.close` | Client -> Server | 目标工作区 **`manage`** | `{ sessionId }` | 终止托管进程组并清零重置内存 `RingBuffer` 与 `vt100` 屏幕矩阵 |
-| `transcript.list` | Client -> Server | 目标工作区 `view`（且需启用 `readonly_transcript_adapter`） | `{ workspaceId }` | 列出本地工作区内通过 `canonicalize()` 与敏感凭证黑名单过滤的安全只读日志文件 |
-| `transcript.read` | Client -> Server | 目标工作区 `view`（且需启用 `readonly_transcript_adapter`） | `{ workspaceId, relativePath, byteOffset?, maxBytes? }` | 校验符号链接未越界且非敏感凭证文件后，通过 `0x20 PLUGIN_READONLY` 单向帧下发只读切片并返回 `{ streamId, byteOffset, byteLen, totalSizeBytes, eof }` |
+| `transcript.list` | Client -> Server | 目标工作区 `view`（且需启用 `readonly_transcript_adapter`） | `{ workspaceId }` | 列出本地 `local` 或非 `root` `wsl2` 工作区内通过 `canonicalize()` / Linux `realpath` 与敏感凭证黑名单过滤的安全只读日志文件 |
+| `transcript.read` | Client -> Server | 目标工作区 `view`（且需启用 `readonly_transcript_adapter`） | `{ workspaceId, relativePath, byteOffset?, maxBytes? }` | 校验非 `root` 身份（`wsl2`）、符号链接未越界且非敏感凭证文件后，通过 `0x20 PLUGIN_READONLY` 单向帧下发只读切片并返回 `{ streamId, byteOffset, byteLen, totalSizeBytes, eof }` |
 | `window.status` | Client -> Server | 目标工作区 `view`（且需启用 `single_window_preview`） | `{ workspaceId }` | 查询宿主机本地 `mlca window grant` 当前是否对该工作区授予了单窗口预览（无远程开启接口） |
 | `window.capture` | Client -> Server | 目标工作区 `view`（需本机激活单窗口授权） | `{ workspaceId }` | 通过真实 OS 单窗口后端（Win32 `PrintWindow` / Linux X11 `XGetImage`）捕获并等比压缩为有界 `image/png`，经 `0x20 PLUGIN_READONLY` 下发并返回预览尺寸与字节数 |
 | `window.clipboard` | Client -> Server | 目标工作区 **`write`**（且本机单独开启 `--allow-clipboard`） | `{ workspaceId, text }` | 向宿主机系统剪贴板写入有界纯文本（绝不自动发送 `Ctrl+V`；默认关闭，未勾选本机二次开关时返回 `-32016`） |

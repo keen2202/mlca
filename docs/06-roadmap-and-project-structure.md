@@ -76,7 +76,7 @@ mlca/
 ├── docs/                             # 架构、安全、协议与准入规范文档库 (01 ~ 06)
 │
 ├── crates/                           # === 阶段一 & 阶段二 核心 Crates ===
-│   ├── mlca-protocol/                # 二进制帧 (0x01~0x05, 0x10, 0xFE/0xFF)、screen_gen 快照纪元、RPC 与配置强校验
+│   ├── mlca-protocol/                # 二进制帧 (0x01~0x05, 0x10, 0x20, 0xFE/0xFF)、RFC 8878 Zstd 有界编解码、screen_gen 快照纪元、RPC 与配置强校验
 │   ├── mlca-authn-web/               # Layer 0 WhoIs、引导面/业务面路由隔离、WebAuthn、__Host- Cookie + 单次 ws_ticket 与连接期到期器
 │   ├── mlca-authz/                   # 预登记 Catalog 解析、按工作区 view/write/manage 裁决、按设备即时撤销与并发握手互斥锁
 │   ├── mlca-pty/                     # Unix PTY / Windows ConPTY (Overlapped 非阻塞写 + Job Object) + WSL 非 root 预检、vt100 快照渲染栅栏、zeroize RingBuffer
@@ -86,11 +86,11 @@ mlca/
 │   └── pwa-client/                   # TypeScript + xterm.js 前端 (配对/登录/续期、快照渲染栅栏、‘未知’输入告警条、物理按键栏、按需只读日志抽屉与独立 DSH Origin 外跳)
 │
 └── modules-staged/                   # === 阶段三 按独立准入门槛逐项引入的可选模块 (全部默认关闭 · 0 冷态开销) ===
-    ├── adapter-readonly-transcript/  # [Gate 1 已实现] 无 mlca-pty/网络依赖、0x20 单向只读会话日志适配器
+    ├── adapter-readonly-transcript/  # [Gate 1 已实现] 无 mlca-pty/网络依赖、支持 local 与非 root wsl2 工作区的 0x20 单向只读会话日志适配器
     ├── notify-status-only/           # [Gate 1 已实现] 物理隔离路径与正文、强制 HTTPS 的纯状态通知模块
     ├── bridge-dsh-web/               # [Gate 2A 已实现] 独立 HTTPS 端口 Origin、剥离 MLCA Cookie、保留 DSH 上游鉴权的 HTTP/WS 转发桥
     ├── stream-single-window/         # [Gate 2B 已实现] Win32/X11 真实单窗口 PNG 捕获与防遮挡校验点击、macOS 预留、`mlca window list / grant --interactive`
-    ├── plugin-sandbox/               # [Gate 3 已实现] Linux Landlock+Seccomp / Win 0 能力 AppContainer+JobObject / macOS Seatbelt 预留 + plugin.toml SHA-256 双检宿主
+    ├── plugin-sandbox/               # [Gate 3 已实现] Linux (x86_64/aarch64) Landlock+Seccomp / Win 0 能力 AppContainer+JobObject / macOS Seatbelt 预留 + plugin.toml SHA-256 双检宿主
     └── native-app/                   # [独立路线 已实现] 独立 `/v1/native/*` 密钥库 PoP 鉴权、多节点管理、Raw-TTY 终端接力与 C-ABI FFI 跨端原生客户端 (`mlca-native`)
 ```
 

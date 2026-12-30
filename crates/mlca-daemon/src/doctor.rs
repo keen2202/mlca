@@ -448,7 +448,18 @@ pub async fn run_doctor_with_config_path(
         audit_unix_file_permissions(config, cfg_p, &mut checks);
     }
 
-    // 9. Stage 3 Gate-2A DSH Web upstream, Gate-2B single-window backend, & Gate-3 kernel sandbox / plugins
+    // 9. Stage 3 Gate-1 transcript adapter, Gate-2A DSH Web upstream, Gate-2B single-window backend, & Gate-3 kernel sandbox / plugins
+    if config.extensions.readonly_transcript_adapter {
+        checks.push(DoctorCheck {
+            name: "extension.readonly_transcript".into(),
+            status: CheckStatus::Pass,
+            detail: format!(
+                "read-only 0x20 transcript slicing enabled (max_read_bytes={}, supports local & non-root wsl2 workspaces; zero PTY writeback)",
+                config.transcript_adapter.max_read_bytes
+            ),
+        });
+    }
+
     if config.extensions.dsh_official_web_forward {
         if let Some(ref up) = config.dsh_web.upstream_addr {
             let origin = config

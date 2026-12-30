@@ -15,6 +15,7 @@ import {
   InputAckStatus,
   InputAckStatusValue,
   InputModeValue,
+  MAX_DISPLAY_PAYLOAD_BYTES,
   PluginListResult,
   PluginRunResult,
   ResizeResult,
@@ -25,10 +26,12 @@ import {
   WindowClickButton,
   WindowStatusResult,
   WS_CLOSE_DEVICE_REVOKED,
+  WS_CLOSE_PROTOCOL_VIOLATION,
   WS_CLOSE_SESSION_EXPIRED,
   WS_SUBPROTOCOL,
 } from "./protocol";
 import { fetchWsTicket } from "./webauthn";
+import { decompressZstdBounded } from "./zstd";
 
 export interface PendingInputEntry {
   clientInputId: number;
@@ -283,10 +286,12 @@ export class MlcaClient {
       lastSeenScreenGen?: number;
       viewCols?: number;
       viewRows?: number;
+      acceptZstd?: boolean;
     }
   ): Promise<{ session: SessionSummary; mode: "snapshot" | "delta" }> {
     return this.callRpc("session.attach", {
       sessionId,
+      acceptZstd: true,
       ...(opts ?? {}),
     });
   }
@@ -298,12 +303,14 @@ export class MlcaClient {
   async sessionAcquireWrite(
     sessionId: number,
     cols: number,
-    rows: number
+    rows: number,
+    acceptZstd = true
   ): Promise<AcquireWriteResult> {
     const res = await this.callRpc<AcquireWriteResult>("session.acquire_write", {
       sessionId,
       cols,
       rows,
+      acceptZstd,
     });
     this.requiredSyncWireSeq.set(sessionId, BigInt(res.syncWireSeq));
     return res;
@@ -483,17 +490,25 @@ export class MlcaClient {
         break;
       }
       case FrameType.ScreenSnapshot: {
+        let renderPayload = frame.payload;
         if (frame.zstdCompressed) {
-          this.callbacks.onProtocolError?.(
-            "收到未启用的 Zstd 压缩快照帧，已忽略以保护终端渲染状态"
-          );
-          break;
+          try {
+            renderPayload = decompressZstdBounded(
+              frame.payload,
+              MAX_DISPLAY_PAYLOAD_BYTES
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            this.callbacks.onProtocolError?.(`Zstd 快照解压失败: ${msg}`);
+            this.ws?.close(WS_CLOSE_PROTOCOL_VIOLATION, "invalid_zstd_snapshot");
+            break;
+          }
         }
         // Update rendered position & send FLOW_ACK ONLY inside xterm.js render completion callback
         // for the currently active session (`docs/03 §1.2`)!
         this.callbacks.onScreenSnapshot(
           frame.sessionId,
-          frame.payload,
+          renderPayload,
           frame.wireSeq,
           frame.ptyOffset,
           frame.screenGen,

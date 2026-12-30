@@ -5,18 +5,19 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use mlca_protocol::{
-    AuthExpiringSoonParams, AuthSessionUpdatedParams, CatalogListResult, InputAckStatus, InputMode,
-    JsonRpcId, JsonRpcMessage, JsonRpcRequest, PluginListParams, PluginListResult, PluginRunParams,
-    PluginRunResult, SessionAcquireWriteParams, SessionAcquireWriteResult, SessionAttachParams,
-    SessionAttachResult, SessionCloseParams, SessionClosedParams, SessionCreateParams,
-    SessionCreateResult, SessionDetachParams, SessionDetachedParams, SessionListResult,
-    SessionReleaseWriteParams, SessionResizeParams, SessionResizeResult, SessionState,
-    SessionSummary, SessionUpdatedParams, TranscriptListParams, TranscriptListResult,
-    TranscriptReadParams, TranscriptReadResult, WindowCaptureParams, WindowCaptureResult,
-    WindowClickButton, WindowClickParams, WindowClipboardParams, WindowStatusParams,
-    WindowStatusResult, WireFrame, WriteLeaseChangedParams, MAX_PLUGIN_READONLY_PAYLOAD_BYTES,
-    NATIVE_CLIENT_HEADER_NAME, NATIVE_CLIENT_HEADER_VALUE, NATIVE_WS_TICKET_HEADER_NAME,
-    WS_CLOSE_DEVICE_REVOKED, WS_CLOSE_PROTOCOL_VIOLATION, WS_CLOSE_SESSION_EXPIRED, WS_SUBPROTOCOL,
+    decompress_zstd_bounded, AuthExpiringSoonParams, AuthSessionUpdatedParams, CatalogListResult,
+    InputAckStatus, InputMode, JsonRpcId, JsonRpcMessage, JsonRpcRequest, PluginListParams,
+    PluginListResult, PluginRunParams, PluginRunResult, SessionAcquireWriteParams,
+    SessionAcquireWriteResult, SessionAttachParams, SessionAttachResult, SessionCloseParams,
+    SessionClosedParams, SessionCreateParams, SessionCreateResult, SessionDetachParams,
+    SessionDetachedParams, SessionListResult, SessionReleaseWriteParams, SessionResizeParams,
+    SessionResizeResult, SessionState, SessionSummary, SessionUpdatedParams, TranscriptListParams,
+    TranscriptListResult, TranscriptReadParams, TranscriptReadResult, WindowCaptureParams,
+    WindowCaptureResult, WindowClickButton, WindowClickParams, WindowClipboardParams,
+    WindowStatusParams, WindowStatusResult, WireFrame, WriteLeaseChangedParams,
+    MAX_DISPLAY_PAYLOAD_BYTES, MAX_PLUGIN_READONLY_PAYLOAD_BYTES, NATIVE_CLIENT_HEADER_NAME,
+    NATIVE_CLIENT_HEADER_VALUE, NATIVE_WS_TICKET_HEADER_NAME, WS_CLOSE_DEVICE_REVOKED,
+    WS_CLOSE_PROTOCOL_VIOLATION, WS_CLOSE_SESSION_EXPIRED, WS_SUBPROTOCOL,
 };
 use rand::RngCore;
 use serde::de::DeserializeOwned;
@@ -28,6 +29,8 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::handshake::client::Request as WsRequest;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message as TungMessage;
 use zeroize::Zeroizing;
 
@@ -458,6 +461,7 @@ impl NativeSessionClient {
 
         let (mut ws_sink, mut ws_reader) = ws_stream.split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<WireFrame>();
+        let (close_tx, mut close_rx) = mpsc::unbounded_channel::<(u16, &'static str)>();
         let (event_tx, event_rx) = mpsc::unbounded_channel::<NativeClientEvent>();
 
         let pending_rpcs: Arc<
@@ -475,13 +479,32 @@ impl NativeSessionClient {
 
         let writer_connected = Arc::clone(&connected);
         let writer_task = tokio::spawn(async move {
-            while let Some(frame) = out_rx.recv().await {
-                if ws_sink
-                    .send(TungMessage::Binary(frame.encode()))
-                    .await
-                    .is_err()
-                {
-                    break;
+            loop {
+                tokio::select! {
+                    maybe_close = close_rx.recv() => {
+                        if let Some((code, reason)) = maybe_close {
+                            let _ = ws_sink
+                                .send(TungMessage::Close(Some(CloseFrame {
+                                    code: CloseCode::from(code),
+                                    reason: reason.into(),
+                                })))
+                                .await;
+                            let _ = ws_sink.close().await;
+                        }
+                        break;
+                    }
+                    maybe_frame = out_rx.recv() => {
+                        let Some(frame) = maybe_frame else {
+                            break;
+                        };
+                        if ws_sink
+                            .send(TungMessage::Binary(frame.encode()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                 }
             }
             writer_connected.store(false, Ordering::SeqCst);
@@ -492,6 +515,7 @@ impl NativeSessionClient {
         let r_state = Arc::clone(&state);
         let r_connected = Arc::clone(&connected);
         let r_out_tx = out_tx.clone();
+        let r_close_tx = close_tx;
         let r_profile = profile.clone();
         let r_bearer = bearer_token.clone();
         let r_tls = tls.clone();
@@ -540,13 +564,33 @@ impl NativeSessionClient {
                                 screen_gen,
                                 cols,
                                 rows,
+                                flags,
                                 payload,
-                                ..
                             } => {
+                                let decoded_payload = if flags.is_zstd_compressed() {
+                                    match decompress_zstd_bounded(
+                                        &payload,
+                                        MAX_DISPLAY_PAYLOAD_BYTES,
+                                    ) {
+                                        Ok(bytes) => bytes,
+                                        Err(_) => {
+                                            let _ = r_close_tx.send((
+                                                WS_CLOSE_PROTOCOL_VIOLATION,
+                                                "invalid_zstd_snapshot",
+                                            ));
+                                            close_reason = DisconnectReason::ProtocolViolation(
+                                                WS_CLOSE_PROTOCOL_VIOLATION,
+                                            );
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    payload
+                                };
                                 if let Ok(mut st) = r_state.write() {
                                     if st.render_gate.active_session_id() == Some(session_id) {
                                         st.vt_screen = vt100::Parser::new(rows, cols, 0);
-                                        st.vt_screen.process(&payload);
+                                        st.vt_screen.process(&decoded_payload);
                                     }
                                 }
                                 let _ = event_tx.send(NativeClientEvent::DisplayBytes {
@@ -557,7 +601,7 @@ impl NativeSessionClient {
                                     is_snapshot: true,
                                     cols: Some(cols),
                                     rows: Some(rows),
-                                    payload,
+                                    payload: decoded_payload,
                                 });
                             }
                             WireFrame::InputAck {
@@ -1003,6 +1047,7 @@ impl NativeSessionClient {
                     last_seen_screen_gen: last_screen_gen,
                     view_cols,
                     view_rows,
+                    accept_zstd: true,
                 },
             )
             .await?;
@@ -1039,6 +1084,7 @@ impl NativeSessionClient {
                     session_id,
                     cols,
                     rows,
+                    accept_zstd: true,
                 },
             )
             .await?;

@@ -1,8 +1,8 @@
 use mlca_authz::{ConnectionId, SessionIdHash, UnifiedAuthRegistry};
 use mlca_protocol::{
     AttentionHint, InputAckStatus, InputMode, JsonRpcNotification, SessionAttachMode,
-    SessionState, SessionSummary, ToolFamily, WireFrame, WorkspacePerm, WriteLeaseChangedParams,
-    WriteLeaseInfo, WriterStateWire, ATTACH_MAX_DELTA_BYTES,
+    SessionState, SessionSummary, SnapshotFlags, ToolFamily, WireFrame, WorkspacePerm,
+    WriteLeaseChangedParams, WriteLeaseInfo, WriterStateWire, ATTACH_MAX_DELTA_BYTES,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
@@ -157,6 +157,7 @@ impl Drop for InFlightWriteGuard<'_> {
 
 struct SubscriberState {
     can_acquire: bool,
+    accept_zstd: bool,
     frame_tx: mpsc::UnboundedSender<WireFrame>,
     flow: ConnectionFlowControl,
     /// Monotonic `(screen_gen, wire_seq)` milestones emitted to this subscriber.
@@ -168,12 +169,14 @@ struct SubscriberState {
 impl SubscriberState {
     fn new(
         can_acquire: bool,
+        accept_zstd: bool,
         frame_tx: mpsc::UnboundedSender<WireFrame>,
         flow: ConnectionFlowControl,
         acked_screen_gen: u64,
     ) -> Self {
         Self {
             can_acquire,
+            accept_zstd,
             frame_tx,
             flow,
             gen_milestones: VecDeque::new(),
@@ -200,6 +203,40 @@ impl SubscriberState {
                 break;
             }
         }
+    }
+}
+
+struct PreparedSnapshot {
+    raw_payload: Vec<u8>,
+    base_flags: SnapshotFlags,
+    compressed_cache: Option<Option<Vec<u8>>>,
+}
+
+impl PreparedSnapshot {
+    fn new(raw_payload: Vec<u8>, base_flags: SnapshotFlags) -> Self {
+        Self {
+            raw_payload,
+            base_flags,
+            compressed_cache: None,
+        }
+    }
+
+    fn payload_for(&mut self, accept_zstd: bool) -> (Vec<u8>, SnapshotFlags) {
+        if accept_zstd {
+            let cached = self.compressed_cache.get_or_insert_with(|| {
+                mlca_protocol::try_compress_snapshot_beneficial(&self.raw_payload)
+            });
+            if let Some(ref zstd_bytes) = cached {
+                return (
+                    zstd_bytes.clone(),
+                    SnapshotFlags::new(true, self.base_flags.is_alt_screen()),
+                );
+            }
+        }
+        (
+            self.raw_payload.clone(),
+            SnapshotFlags::new(false, self.base_flags.is_alt_screen()),
+        )
     }
 }
 
@@ -385,6 +422,7 @@ impl ManagedSession {
 
     /// Subscribe a connection in read-only observer mode (`session.attach`, `docs/03 §1.2`).
     /// Forces a complete `0x03 SCREEN_SNAPSHOT` unless `screen_gen`, dimensions, AND ring-buffer gap (<= 32 KiB) all match!
+    #[allow(clippy::too_many_arguments)]
     pub fn attach(
         &self,
         conn_id: ConnectionId,
@@ -393,6 +431,31 @@ impl ManagedSession {
         last_seen_screen_gen: Option<u64>,
         view_cols: Option<u16>,
         view_rows: Option<u16>,
+        frame_tx: mpsc::UnboundedSender<WireFrame>,
+    ) -> AttachOutcome {
+        self.attach_with_zstd(
+            conn_id,
+            can_write,
+            last_seen_pty_offset,
+            last_seen_screen_gen,
+            view_cols,
+            view_rows,
+            false,
+            frame_tx,
+        )
+    }
+
+    /// Subscribe a connection with optional RFC 8878 Zstd snapshot negotiation (`accept_zstd`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_with_zstd(
+        &self,
+        conn_id: ConnectionId,
+        can_write: bool,
+        last_seen_pty_offset: Option<u64>,
+        last_seen_screen_gen: Option<u64>,
+        view_cols: Option<u16>,
+        view_rows: Option<u16>,
+        accept_zstd: bool,
         frame_tx: mpsc::UnboundedSender<WireFrame>,
     ) -> AttachOutcome {
         let mut inner = self.inner.lock().expect("session inner poisoned");
@@ -442,11 +505,13 @@ impl ManagedSession {
             } else {
                 None
             };
-            let sub = SubscriberState::new(can_write, frame_tx, flow, cur_gen);
+            let sub = SubscriberState::new(can_write, accept_zstd, frame_tx, flow, cur_gen);
             inner.subscribers.insert(conn_id, sub);
             (SessionAttachMode::Delta, delta_frame, None)
         } else {
-            let (snap_payload, flags) = inner.screen.export_snapshot();
+            let (raw_snap, base_flags) = inner.screen.export_snapshot();
+            let mut prepared = PreparedSnapshot::new(raw_snap, base_flags);
+            let (snap_payload, flags) = prepared.payload_for(accept_zstd);
             let (wire_seq, snap_frame) = flow.emit_snapshot(
                 snap_payload,
                 cur_offset,
@@ -455,7 +520,7 @@ impl ManagedSession {
                 cur_rows,
                 flags,
             );
-            let mut sub = SubscriberState::new(can_write, frame_tx, flow, 0);
+            let mut sub = SubscriberState::new(can_write, accept_zstd, frame_tx, flow, 0);
             sub.record_emitted_frame(wire_seq, cur_gen);
             inner.subscribers.insert(conn_id, sub);
             (SessionAttachMode::Snapshot, Some(snap_frame), Some(wire_seq))
@@ -558,6 +623,20 @@ impl ManagedSession {
         rows: u16,
         frame_tx: mpsc::UnboundedSender<WireFrame>,
     ) -> Result<AcquireWriteOutcome, SessionError> {
+        self.acquire_write_with_zstd(conn_id, device_id, cols, rows, false, frame_tx)
+            .await
+    }
+
+    /// Atomic single-writer takeover with optional RFC 8878 Zstd snapshot negotiation (`accept_zstd`).
+    pub async fn acquire_write_with_zstd(
+        &self,
+        conn_id: ConnectionId,
+        device_id: String,
+        cols: u16,
+        rows: u16,
+        accept_zstd: bool,
+        frame_tx: mpsc::UnboundedSender<WireFrame>,
+    ) -> Result<AcquireWriteOutcome, SessionError> {
         if cols == 0 || rows == 0 {
             return Err(SessionError::InvalidDimensions { cols, rows });
         }
@@ -624,12 +703,14 @@ impl ManagedSession {
         let sub = inner.subscribers.entry(conn_id).or_insert_with(|| {
             SubscriberState::new(
                 true,
+                accept_zstd,
                 frame_tx.clone(),
                 ConnectionFlowControl::new(self.session_id),
                 0,
             )
         });
         sub.can_acquire = true;
+        sub.accept_zstd |= accept_zstd;
         sub.frame_tx = frame_tx;
 
         // Export fresh complete `0x03 SCREEN_SNAPSHOT` and record its `(sync_wire_seq, cur_gen)`.
@@ -637,13 +718,15 @@ impl ManagedSession {
         // read-only observer so observer terminals stay synchronized with the new `(cols, rows)`.
         let cur_offset = inner.ring_buffer.end_offset();
         let cur_gen = inner.screen.screen_gen();
-        let (snap_payload, flags) = inner.screen.export_snapshot();
+        let (raw_snap, base_flags) = inner.screen.export_snapshot();
+        let mut prepared = PreparedSnapshot::new(raw_snap, base_flags);
         let mut sync_wire_seq = 0u64;
         let mut outbound_snaps: Vec<(ConnectionId, WireFrame)> = Vec::new();
         for (&cid, sub) in inner.subscribers.iter_mut() {
             if cid == conn_id || (resized && sub.flow.state() != FlowState::Coalescing) {
+                let (snap_payload, flags) = prepared.payload_for(sub.accept_zstd);
                 let (seq, frame) = sub.flow.emit_snapshot(
-                    snap_payload.clone(),
+                    snap_payload,
                     cur_offset,
                     cur_gen,
                     cols,
@@ -937,7 +1020,8 @@ impl ManagedSession {
         let cur_gen = inner.screen.screen_gen();
         let cur_cols = inner.screen.cols();
         let cur_rows = inner.screen.rows();
-        let (snap_payload, flags) = inner.screen.export_snapshot();
+        let (raw_snap, base_flags) = inner.screen.export_snapshot();
+        let mut prepared = PreparedSnapshot::new(raw_snap, base_flags);
 
         // Emit fresh `0x03 SCREEN_SNAPSHOT` to the writer (mandatory SyncPending barrier) AND to
         // all non-coalescing read-only observers so observer terminals never suffer dimension desync.
@@ -945,8 +1029,9 @@ impl ManagedSession {
         let mut outbound_snaps: Vec<(ConnectionId, WireFrame)> = Vec::new();
         for (&cid, sub) in inner.subscribers.iter_mut() {
             if cid == conn_id || sub.flow.state() != FlowState::Coalescing {
+                let (snap_payload, flags) = prepared.payload_for(sub.accept_zstd);
                 let (seq, snap_frame) = sub.flow.emit_snapshot(
-                    snap_payload.clone(),
+                    snap_payload,
                     cur_offset,
                     cur_gen,
                     cur_cols,
@@ -1011,8 +1096,10 @@ impl ManagedSession {
             let cur_gen = inner.screen.screen_gen();
             let cols = inner.screen.cols();
             let rows = inner.screen.rows();
-            let (snap_payload, flags) = inner.screen.export_snapshot();
+            let (raw_snap, base_flags) = inner.screen.export_snapshot();
+            let mut prepared = PreparedSnapshot::new(raw_snap, base_flags);
             if let Some(sub) = inner.subscribers.get_mut(&conn_id) {
+                let (snap_payload, flags) = prepared.payload_for(sub.accept_zstd);
                 let (seq, snap_frame) = sub
                     .flow
                     .emit_snapshot(snap_payload, cur_offset, cur_gen, cols, rows, flags);

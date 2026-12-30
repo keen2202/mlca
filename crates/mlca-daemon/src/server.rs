@@ -4,7 +4,7 @@ use hyper::body::Incoming;
 use hyper::Request;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
-use mlca_adapter_readonly_transcript::ReadonlyTranscriptAdapter;
+use mlca_adapter_readonly_transcript::{ReadonlyTranscriptAdapter, WslReadonlyRunner};
 use mlca_authn_web::{
     build_router, enumerate_tailscale_bind_addrs, load_default_root_store, AuthWebState,
     HotReloadCertResolver, NativeAuthService, PluginViewError, PluginViewProvider,
@@ -114,6 +114,7 @@ impl DaemonRuntime {
             cert_info,
             root_store,
             None,
+            None,
         )
     }
 
@@ -153,6 +154,33 @@ impl DaemonRuntime {
         root_store: Arc<rustls::RootCertStore>,
         window_backend_override: Option<Arc<dyn WindowBackend>>,
     ) -> anyhow::Result<Self> {
+        Self::build_with_root_store_and_overrides(
+            config,
+            data_dir,
+            driver,
+            wsl_probe,
+            tailscale,
+            assets,
+            root_store,
+            window_backend_override,
+            None,
+        )
+    }
+
+    /// Extended constructor allowing automated acceptance suites to inject deterministic
+    /// `WindowBackend` and/or `WslReadonlyRunner` implementations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_root_store_and_overrides(
+        config: MlcaConfig,
+        data_dir: PathBuf,
+        driver: Arc<dyn PtyDriver>,
+        wsl_probe: Arc<dyn WslProbeRunner>,
+        tailscale: Arc<dyn TailscaleClient>,
+        assets: StaticAssetStore,
+        root_store: Arc<rustls::RootCertStore>,
+        window_backend_override: Option<Arc<dyn WindowBackend>>,
+        wsl_transcript_runner_override: Option<Arc<dyn WslReadonlyRunner>>,
+    ) -> anyhow::Result<Self> {
         let (cert_resolver, cert_info) = HotReloadCertResolver::load_with_roots(
             config.network.tls_cert_path.clone(),
             config.network.tls_key_path.clone(),
@@ -170,6 +198,7 @@ impl DaemonRuntime {
             cert_info,
             root_store,
             window_backend_override,
+            wsl_transcript_runner_override,
         )
     }
 
@@ -185,6 +214,7 @@ impl DaemonRuntime {
         cert_info: mlca_authn_web::ValidatedCertInfo,
         root_store: Arc<rustls::RootCertStore>,
         window_backend_override: Option<Arc<dyn WindowBackend>>,
+        wsl_transcript_runner_override: Option<Arc<dyn WslReadonlyRunner>>,
     ) -> anyhow::Result<Self> {
         info!(
             fqdn = %cert_info.matched_fqdn,
@@ -210,9 +240,13 @@ impl DaemonRuntime {
         // Stage 3 Gate-1 Optional Modules (`docs/05 §3–§4`):
         // Cold zero-overhead when disabled (`false`): 0 allocations, 0 tasks, 0 watchers.
         let transcript_adapter = if config.extensions.readonly_transcript_adapter {
-            Some(Arc::new(ReadonlyTranscriptAdapter::new(
-                config.transcript_adapter.max_read_bytes,
-            )))
+            Some(Arc::new(match wsl_transcript_runner_override {
+                Some(runner) => ReadonlyTranscriptAdapter::with_wsl_runner(
+                    config.transcript_adapter.max_read_bytes,
+                    runner,
+                ),
+                None => ReadonlyTranscriptAdapter::new(config.transcript_adapter.max_read_bytes),
+            }))
         } else {
             None
         };
